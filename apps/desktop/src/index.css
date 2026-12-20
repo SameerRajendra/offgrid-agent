@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+}
+
+:root {
+  color-scheme: light dark;
+}
+
+html, body, #root {
+  height: 100%;
+}
+
+body {
+  @apply bg-neutral-50 text-neutral-900 antialiased dark:bg-neutral-950 dark:text-neutral-100;
+}
+
+.prose-answer :where(p, ul, ol, pre, table, h1, h2, h3, h4) { @apply my-2; }
+.prose-answer :where(h1, h2, h3, h4) { @apply font-semibold; }
+.prose-answer h3 { @apply text-base; }
+.prose-answer ul { @apply list-disc pl-5; }
+.prose-answer ol { @apply list-decimal pl-5; }
+.prose-answer code { @apply rounded bg-neutral-200/70 px-1 py-0.5 font-mono text-[0.85em] dark:bg-neutral-800; }
+.prose-answer pre { @apply overflow-x-auto rounded-md bg-neutral-200/70 p-3 dark:bg-neutral-900; }
+.prose-answer pre code { @apply bg-transparent p-0; }
+.prose-answer a { @apply text-blue-600 underline dark:text-blue-400; }
+.prose-answer table { @apply border-collapse text-sm; }
+.prose-answer :where(th, td) { @apply border border-neutral-300 px-2 py-1 dark:border-neutral-700; }

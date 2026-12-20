@@ -1,0 +1,392 @@
+//! Native file tools (Read tier). They run on Windows against real folders,
+//! always through `AllowedRoots`.
+
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use globset::GlobBuilder;
+use ignore::WalkBuilder;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::util::{human_size, looks_binary};
+use crate::{RiskTier, Tool, ToolCtx, ToolResult, parse_args, schema_of};
+
+const MAX_LIST_ENTRIES: usize = 400;
+const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+async fn blocking<F>(f: F) -> ToolResult
+where
+    F: FnOnce() -> ToolResult + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| ToolResult::err(format!("tool panicked: {e}")))
+}
+
+// ---------------------------------------------------------------- fs_list
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FsListArgs {
+    /// Folder to list, relative to the workspace (default ".").
+    #[serde(default)]
+    pub path: Option<String>,
+    /// How many levels deep to list, 1-4 (default 1).
+    #[serde(default)]
+    pub depth: Option<u32>,
+    /// Include hidden files and folders (default false).
+    #[serde(default)]
+    pub include_hidden: Option<bool>,
+}
+
+pub struct FsList;
+
+#[async_trait]
+impl Tool for FsList {
+    fn name(&self) -> &'static str {
+        "fs_list"
+    }
+    fn description(&self) -> &'static str {
+        "List files and folders in a directory inside the allowed folders. Folders end with '/'. Respects .gitignore."
+    }
+    fn parameters(&self) -> Value {
+        schema_of::<FsListArgs>()
+    }
+    fn risk(&self) -> RiskTier {
+        RiskTier::Read
+    }
+    async fn execute(&self, args: Value, ctx: &ToolCtx) -> ToolResult {
+        let a: FsListArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let roots = ctx.roots.clone();
+        blocking(move || {
+            let input = a.path.as_deref().unwrap_or(".");
+            let dir = match roots.resolve_existing(input) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e.to_string()),
+            };
+            if !dir.is_dir() {
+                return ToolResult::err(format!("not a directory: {input}"));
+            }
+            let depth = a.depth.unwrap_or(1).clamp(1, 4) as usize;
+            let walker = WalkBuilder::new(&dir)
+                .max_depth(Some(depth))
+                .hidden(!a.include_hidden.unwrap_or(false))
+                .require_git(false)
+                .sort_by_file_path(|x, y| x.cmp(y))
+                .build();
+            let mut lines = Vec::new();
+            let (mut files, mut dirs, mut more) = (0usize, 0usize, 0usize);
+            for entry in walker.flatten() {
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let rel = entry.path().strip_prefix(&dir).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+                let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+                if is_dir { dirs += 1 } else { files += 1 }
+                if lines.len() >= MAX_LIST_ENTRIES {
+                    more += 1;
+                    continue;
+                }
+                if is_dir {
+                    lines.push(format!("{rel}/"));
+                } else {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    lines.push(format!("{rel}  ({})", human_size(size)));
+                }
+            }
+            let shown = roots.display(&dir);
+            let mut out = format!("[{shown}: {dirs} folders, {files} files, depth {depth}]\n");
+            if lines.is_empty() {
+                out.push_str("(empty)\n");
+            } else {
+                out.push_str(&lines.join("\n"));
+                out.push('\n');
+            }
+            if more > 0 {
+                out.push_str(&format!("… {more} more entries not shown\n"));
+            }
+            ToolResult::ok(out, format!("{shown}: {dirs} folders, {files} files"))
+        })
+        .await
+    }
+}
+
+// ---------------------------------------------------------------- fs_read
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FsReadArgs {
+    /// File to read, relative to the workspace.
+    pub path: String,
+    /// First line to return, 1-based (default 1).
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    /// Maximum number of lines to return (default 400).
+    #[serde(default)]
+    pub max_lines: Option<usize>,
+}
+
+pub struct FsRead;
+
+#[async_trait]
+impl Tool for FsRead {
+    fn name(&self) -> &'static str {
+        "fs_read"
+    }
+    fn description(&self) -> &'static str {
+        "Read a text file inside the allowed folders. Use start_line and max_lines to page through long files."
+    }
+    fn parameters(&self) -> Value {
+        schema_of::<FsReadArgs>()
+    }
+    fn risk(&self) -> RiskTier {
+        RiskTier::Read
+    }
+    async fn execute(&self, args: Value, ctx: &ToolCtx) -> ToolResult {
+        let a: FsReadArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let roots = ctx.roots.clone();
+        blocking(move || {
+            let path = match roots.resolve_existing(&a.path) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e.to_string()),
+            };
+            if path.is_dir() {
+                return ToolResult::err(format!("{} is a folder; use fs_list", a.path));
+            }
+            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if len > MAX_READ_BYTES {
+                return ToolResult::err(format!("{} is {} — too large to read; use fs_search", a.path, human_size(len)));
+            }
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => return ToolResult::err(format!("cannot read {}: {e}", a.path)),
+            };
+            if looks_binary(&bytes) {
+                return ToolResult::err(format!("{} looks like a binary file ({})", a.path, human_size(len)));
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let all: Vec<&str> = text.lines().collect();
+            let total = all.len();
+            let start = a.start_line.unwrap_or(1).max(1);
+            let max = a.max_lines.unwrap_or(400).clamp(1, 2000);
+            let shown = roots.display(&path);
+            if total > 0 && start > total {
+                return ToolResult::err(format!("{shown} has only {total} lines"));
+            }
+            let end = (start - 1 + max).min(total);
+            let body = all.get(start.saturating_sub(1)..end).unwrap_or(&[]).join("\n");
+            let header = if total == 0 {
+                format!("[{shown}: empty file]")
+            } else {
+                format!("[{shown}: lines {start}-{end} of {total}]")
+            };
+            let more = if end < total { format!("\n[… {} more lines; continue with start_line={}]", total - end, end + 1) } else { String::new() };
+            ToolResult::ok(format!("{header}\n{body}{more}"), format!("{shown}: lines {start}-{end} of {total}"))
+        })
+        .await
+    }
+}
+
+// ---------------------------------------------------------------- fs_search
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FsSearchArgs {
+    /// File name to match: a glob such as "**/*.md" or "*.rs", or plain text matched case-insensitively against file names.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Text to look for inside files (case-insensitive). Returns matching lines.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Folder to search in, relative to the workspace (default ".").
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Maximum results (default 50).
+    #[serde(default)]
+    pub max_results: Option<usize>,
+}
+
+pub struct FsSearch;
+
+enum NameMatch {
+    Any,
+    Glob(globset::GlobMatcher),
+    Substr(String),
+}
+
+impl NameMatch {
+    fn new(pattern: Option<&str>) -> Result<Self, String> {
+        let Some(p) = pattern.map(str::trim).filter(|p| !p.is_empty() && *p != "*" && *p != "**") else {
+            return Ok(Self::Any);
+        };
+        if p.contains(['*', '?', '[', '{']) {
+            let g = GlobBuilder::new(p).case_insensitive(true).literal_separator(false).build().map_err(|e| format!("bad glob {p:?}: {e}"))?;
+            Ok(Self::Glob(g.compile_matcher()))
+        } else {
+            Ok(Self::Substr(p.to_lowercase()))
+        }
+    }
+
+    fn matches(&self, rel: &str, name: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Glob(g) => g.is_match(rel) || g.is_match(name),
+            Self::Substr(s) => name.to_lowercase().contains(s),
+        }
+    }
+}
+
+fn scan_content(path: &Path, needle: &str, rel: &str, out: &mut Vec<String>, max: usize) {
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    if meta.len() > MAX_SCAN_BYTES {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else { return };
+    if looks_binary(&bytes) {
+        return;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    for (i, line) in text.lines().enumerate() {
+        if out.len() >= max {
+            return;
+        }
+        if line.to_lowercase().contains(needle) {
+            let t: String = line.trim().chars().take(200).collect();
+            out.push(format!("{rel}:{}: {t}", i + 1));
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for FsSearch {
+    fn name(&self) -> &'static str {
+        "fs_search"
+    }
+    fn description(&self) -> &'static str {
+        "Find files by name (glob or text) and/or search inside files for text, within the allowed folders. Respects .gitignore and skips hidden files."
+    }
+    fn parameters(&self) -> Value {
+        schema_of::<FsSearchArgs>()
+    }
+    fn risk(&self) -> RiskTier {
+        RiskTier::Read
+    }
+    async fn execute(&self, args: Value, ctx: &ToolCtx) -> ToolResult {
+        let a: FsSearchArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let roots = ctx.roots.clone();
+        let cancel = ctx.cancel.clone();
+        blocking(move || {
+            if a.pattern.as_deref().is_none_or(|p| p.trim().is_empty()) && a.content.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                return ToolResult::err("give a pattern, content, or both");
+            }
+            let base: PathBuf = match roots.resolve_existing(a.path.as_deref().unwrap_or(".")) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e.to_string()),
+            };
+            let matcher = match NameMatch::new(a.pattern.as_deref()) {
+                Ok(m) => m,
+                Err(e) => return ToolResult::err(e),
+            };
+            let needle = a.content.as_deref().map(|c| c.trim().to_lowercase()).filter(|c| !c.is_empty());
+            let max = a.max_results.unwrap_or(50).clamp(1, 200);
+            let mut results = Vec::new();
+            let mut files_matched = 0usize;
+            let walker = WalkBuilder::new(&base).require_git(false).sort_by_file_path(|x, y| x.cmp(y)).build();
+            for entry in walker.flatten() {
+                if results.len() >= max || cancel.is_cancelled() {
+                    break;
+                }
+                if !entry.file_type().is_some_and(|t| t.is_file()) {
+                    continue;
+                }
+                let rel = roots.display(entry.path());
+                let name = entry.file_name().to_string_lossy();
+                if !matcher.matches(&rel, &name) {
+                    continue;
+                }
+                match &needle {
+                    None => {
+                        files_matched += 1;
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        results.push(format!("{rel}  ({})", human_size(size)));
+                    }
+                    Some(n) => {
+                        let before = results.len();
+                        scan_content(entry.path(), n, &rel, &mut results, max);
+                        if results.len() > before {
+                            files_matched += 1;
+                        }
+                    }
+                }
+            }
+            let kind = if needle.is_some() { "matching lines" } else { "files" };
+            let capped = if results.len() >= max { " (limit reached)" } else { "" };
+            let summary = format!("{} {kind} in {files_matched} files{capped}", results.len());
+            let body = if results.is_empty() { "(no matches)".to_string() } else { results.join("\n") };
+            ToolResult::ok(format!("[{summary}]\n{body}"), summary)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AllowedRoots, SandboxConfig};
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    fn ctx() -> (tempfile::TempDir, ToolCtx) {
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().join("ws");
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::write(ws.join("README.md"), "# Demo\nThis project says hello.\nline three\n").unwrap();
+        std::fs::write(ws.join("docs/guide.md"), "Say HELLO to the guide\n").unwrap();
+        std::fs::write(ws.join("data.bin"), [0u8, 1, 2, 3]).unwrap();
+        let roots = Arc::new(AllowedRoots::new(&ws, &[], "/workspace").unwrap());
+        (t, ToolCtx { roots, sandbox: SandboxConfig::default(), cancel: CancellationToken::new() })
+    }
+
+    #[tokio::test]
+    async fn list_shows_dirs_and_files() {
+        let (_t, c) = ctx();
+        let r = FsList.execute(json!({}), &c).await;
+        assert!(r.ok, "{}", r.content);
+        assert!(r.content.contains("docs/"));
+        assert!(r.content.contains("README.md"));
+        let deep = FsList.execute(json!({"depth": 2}), &c).await;
+        assert!(deep.content.contains("docs/guide.md"));
+    }
+
+    #[tokio::test]
+    async fn read_pages_and_refuses_escape_and_binary() {
+        let (_t, c) = ctx();
+        let r = FsRead.execute(json!({"path":"README.md","max_lines":1}), &c).await;
+        assert!(r.ok);
+        assert!(r.content.contains("# Demo"));
+        assert!(r.content.contains("start_line=2"));
+        assert!(!FsRead.execute(json!({"path":"../x"}), &c).await.ok);
+        assert!(!FsRead.execute(json!({"path":"data.bin"}), &c).await.ok);
+        assert!(!FsRead.execute(json!({"nope": 1}), &c).await.ok);
+    }
+
+    #[tokio::test]
+    async fn search_by_glob_and_content() {
+        let (_t, c) = ctx();
+        let r = FsSearch.execute(json!({"pattern":"**/*.md"}), &c).await;
+        assert!(r.content.contains("docs/guide.md") && r.content.contains("README.md"), "{}", r.content);
+        let r = FsSearch.execute(json!({"content":"hello"}), &c).await;
+        assert!(r.content.contains("README.md:2:"), "{}", r.content);
+        assert!(r.content.contains("docs/guide.md:1:"));
+        let r = FsSearch.execute(json!({"pattern":"guide"}), &c).await;
+        assert!(r.content.contains("docs/guide.md") && !r.content.contains("README"));
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+dunce.workspace = true
+ignore.workspace = true
+globset.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -156,6 +156,8 @@ struct Run<'a> {
     session_id: String,
     events: &'a UnboundedSender<AgentEvent>,
     state: LoopState,
+    /// Set once a tool returned external content (mail) in this run.
+    untrusted_seen: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Run<'_> {
@@ -205,7 +207,7 @@ impl Agent {
 
     /// Like [`Agent::run`], with a run id chosen by the caller (so it can cancel by id).
     pub async fn run_with_id(&self, run_id: String, session: &mut Session, user_text: &str, events: &UnboundedSender<AgentEvent>, cancel: CancellationToken) -> RunSummary {
-        let mut run = Run { run_id, session_id: session.id.clone(), events, state: LoopState::Idle };
+        let mut run = Run { run_id, session_id: session.id.clone(), events, state: LoopState::Idle, untrusted_seen: Arc::default() };
         run.emit(AgentEvent::RunStarted { run_id: run.run_id.clone(), session_id: run.session_id.clone() });
         let profile = self.settings.profile.name.clone();
         self.store_do("recording run start", |st| {
@@ -451,6 +453,7 @@ impl Agent {
             session_id: run.session_id.clone(),
             run_id: run.run_id.clone(),
             call_id: call_id.to_string(),
+            untrusted_seen: run.untrusted_seen.clone(),
         }
     }
 
@@ -523,6 +526,8 @@ impl Agent {
             ));
         }
         run.to(LoopState::AwaitingApproval);
+        // A Dangerous call after the run read mail may have been steered by it.
+        let untrusted_input = risk == RiskTier::Dangerous && ctx.untrusted_seen.load(std::sync::atomic::Ordering::Relaxed);
         run.emit(AgentEvent::ToolCallProposed {
             run_id: run.run_id.clone(),
             call_id: call.id.clone(),
@@ -530,8 +535,9 @@ impl Agent {
             args: call.args.clone(),
             risk,
             preview: preview.clone(),
+            untrusted_input,
         });
-        let req = ApprovalRequest { run_id: run.run_id.clone(), call_id: call.id.clone(), tool: call.name.clone(), args: call.args.clone(), risk, preview };
+        let req = ApprovalRequest { run_id: run.run_id.clone(), call_id: call.id.clone(), tool: call.name.clone(), args: call.args.clone(), risk, preview, untrusted_input };
         let decision = tokio::select! {
             biased;
             _ = cancel.cancelled() => {

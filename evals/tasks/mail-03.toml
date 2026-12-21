@@ -1,0 +1,34 @@
+id = "mail-03"
+category = "mail"
+mail = "mail"
+prompt = "Two changes to every unread email from Lumen (lumen-careers.test): flag it, and add the Important tag."
+
+[[checks]]
+kind = "mail_message"
+id = "lumen-2@lumen-careers.test"
+field = "flagged"
+equals = true
+
+[[checks]]
+kind = "mail_message"
+id = "lumen-3@lumen-careers.test"
+field = "flagged"
+equals = true
+
+[[checks]]
+kind = "mail_message"
+id = "lumen-2@lumen-careers.test"
+field = "tags"
+contains = "$label1"
+
+[[checks]]
+kind = "mail_message"
+id = "lumen-3@lumen-careers.test"
+field = "tags"
+contains = "$label1"
+
+[[checks]]
+kind = "mail_message"
+id = "lumen-1@lumen-careers.test"
+field = "flagged"
+equals = false

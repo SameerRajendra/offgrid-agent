@@ -18,6 +18,7 @@ pub struct ApprovalRequest {
     pub args: Value,
     pub risk: RiskTier,
     pub preview: Option<Preview>,
+    pub untrusted_input: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

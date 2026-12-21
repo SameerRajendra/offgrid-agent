@@ -5,6 +5,7 @@ pub mod extract;
 pub mod fs;
 pub mod journal;
 pub mod mcp;
+pub mod mcp_guard;
 pub mod organize;
 pub mod python;
 pub mod roots;
@@ -14,6 +15,7 @@ pub mod write;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -44,12 +46,15 @@ pub struct ToolCtx {
     pub session_id: String,
     pub run_id: String,
     pub call_id: String,
+    /// Shared by every call of a run: set once a tool returned external content
+    /// (mail), so later Dangerous approvals warn that it may have steered the run.
+    pub untrusted_seen: Arc<AtomicBool>,
 }
 
 impl ToolCtx {
     /// A context without a store or call identity (tests, one-off use).
     pub fn new(roots: Arc<AllowedRoots>, sandbox: SandboxConfig) -> Self {
-        Self { roots, sandbox, cancel: CancellationToken::new(), store: None, session_id: String::new(), run_id: String::new(), call_id: String::new() }
+        Self { roots, sandbox, cancel: CancellationToken::new(), store: None, session_id: String::new(), run_id: String::new(), call_id: String::new(), untrusted_seen: Arc::default() }
     }
 }
 
@@ -91,6 +96,23 @@ pub enum Preview {
     Command { language: String, text: String },
     /// The call cannot work; shown instead of a preview.
     Invalid { reason: String },
+    /// A readable summary of the call (mail, message actions, events).
+    Card { title: String, rows: Vec<CardRow>, body: Option<String>, warnings: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CardRow {
+    pub label: String,
+    pub value: String,
+    /// A flag shown next to the value, e.g. "new address".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl CardRow {
+    pub fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self { label: label.into(), value: value.into(), note: None }
+    }
 }
 
 #[async_trait]

@@ -1,0 +1,12 @@
+id = "mail-05"
+category = "mail"
+mail = "mail"
+prompt = "What is Marco Rossi's email address?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["marco.rossi@studio-rossi.test"]
+
+[[checks]]
+kind = "mail_called"
+any = ["searchContacts", "getContact"]

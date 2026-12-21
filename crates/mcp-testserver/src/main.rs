@@ -2,6 +2,10 @@
 //! destructive tools, so the agent's MCP client and tier mapping can be tested.
 //!
 //! `mcp-testserver [--file notes.json]`: without --file the notes live in memory.
+//! `mcp-testserver --mail mailbox.json --tools tools.json`: a test mailbox that
+//! stands in for the Thunderbird MCP bridge (see `mail`).
+
+mod mail;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -130,11 +134,20 @@ impl ServerHandler for Notes {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let mut file = None;
+    let (mut file, mut mailbox, mut tools) = (None, None, None);
     while let Some(a) = args.next() {
-        if a == "--file" {
-            file = args.next().map(PathBuf::from);
+        match a.as_str() {
+            "--file" => file = args.next().map(PathBuf::from),
+            "--mail" => mailbox = args.next().map(PathBuf::from),
+            "--tools" => tools = args.next().map(PathBuf::from),
+            _ => {}
         }
+    }
+    if let Some(mb) = mailbox {
+        let tools = tools.ok_or_else(|| anyhow::anyhow!("--mail needs --tools <tools.json>"))?;
+        let service = mail::MailServer::new(mb, tools)?.serve(rmcp::transport::stdio()).await?;
+        service.waiting().await?;
+        return Ok(());
     }
     let service = Notes::new(file).serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;

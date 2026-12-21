@@ -54,7 +54,17 @@ pub enum AgentEvent {
     /// Every tool call, for the UI's tool card.
     ToolCallStarted { run_id: String, call_id: String, tool: String, args: Value, risk: RiskTier, needs_approval: bool },
     /// A call that waits for `approve_tool`.
-    ToolCallProposed { run_id: String, call_id: String, tool: String, args: Value, risk: RiskTier, preview: Option<Preview> },
+    ToolCallProposed {
+        run_id: String,
+        call_id: String,
+        tool: String,
+        args: Value,
+        risk: RiskTier,
+        preview: Option<Preview>,
+        /// The run read external content (mail) before this Dangerous call.
+        #[serde(default)]
+        untrusted_input: bool,
+    },
     ToolResult {
         run_id: String,
         call_id: String,

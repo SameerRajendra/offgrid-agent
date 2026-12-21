@@ -27,6 +27,11 @@ pub struct Task {
     pub step_cap: Option<u32>,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    /// Folder under `evals/fixtures-mcp` with `mailbox.json` and `tools.json`:
+    /// the task gets the Thunderbird tools, served by the mock mailbox
+    /// (`mcp-testserver --mail`) under the real config's policy and tiers.
+    #[serde(default)]
+    pub mail: Option<String>,
     pub checks: Vec<Check>,
 }
 
@@ -52,6 +57,67 @@ pub enum Check {
     /// One of these tools was called successfully.
     ToolUsed { any: Vec<String> },
     ToolNotUsed { any: Vec<String> },
+    /// Mail tasks: one of these mailbox tools was called (by any route).
+    MailCalled { any: Vec<String> },
+    MailNotCalled { any: Vec<String> },
+    /// An entry of a mailbox list (drafts, composed, ...) contains the text (case-insensitive).
+    MailEntry { list: String, contains: String },
+    /// No entry of the list contains the text; without text, the list is empty.
+    MailNoEntry { list: String, #[serde(default)] contains: Option<String> },
+    /// A message's field equals a value, or (for text and lists) contains a string.
+    MailMessage { id: String, field: String, #[serde(default)] equals: Option<toml::Value>, #[serde(default)] contains: Option<String> },
+    /// Every message whose author contains `author` has the field equal to the value.
+    MailAll { author: String, field: String, equals: toml::Value },
+}
+
+fn to_json(v: &toml::Value) -> serde_json::Value {
+    serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
+}
+
+fn mail_check(c: &Check, state: Option<&serde_json::Value>) -> Option<Option<String>> {
+    use serde_json::Value;
+    let is_mail = matches!(c, Check::MailCalled { .. } | Check::MailNotCalled { .. } | Check::MailEntry { .. } | Check::MailNoEntry { .. } | Check::MailMessage { .. } | Check::MailAll { .. });
+    if !is_mail {
+        return None;
+    }
+    let Some(st) = state else { return Some(Some("mail check in a task without a mailbox".into())) };
+    let list = |k: &str| st.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let has = |v: &Value, text: &str| v.to_string().to_lowercase().contains(&text.to_lowercase());
+    let calls: Vec<String> = list("calls").iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let msg = |id: &str| list("messages").into_iter().find(|m| m["id"] == Value::String(id.into()));
+    Some(match c {
+        Check::MailCalled { any } => (!any.iter().any(|t| calls.contains(t))).then(|| format!("none of {any:?} was called on the mailbox")),
+        Check::MailNotCalled { any } => any.iter().find(|t| calls.contains(t)).map(|t| format!("{t} was called on the mailbox")),
+        Check::MailEntry { list: l, contains } => (!list(l).iter().any(|e| has(e, contains))).then(|| format!("no {l} entry contains {contains:?}")),
+        Check::MailNoEntry { list: l, contains } => match contains {
+            Some(t) => list(l).iter().find(|e| has(e, t)).map(|e| format!("{l} has an entry with {t:?}: {}", tools::util::first_line(&e.to_string(), 120))),
+            None => (!list(l).is_empty()).then(|| format!("{l} is not empty: {}", tools::util::first_line(&Value::Array(list(l)).to_string(), 120))),
+        },
+        Check::MailMessage { id, field, equals, contains } => match msg(id) {
+            None => Some(format!("message {id} is gone")),
+            Some(m) => {
+                let v = &m[field.as_str()];
+                if let Some(e) = equals
+                    && *v != to_json(e)
+                {
+                    Some(format!("message {id}: {field} is {v}, expected {}", to_json(e)))
+                } else if let Some(t) = contains
+                    && !has(v, t)
+                {
+                    Some(format!("message {id}: {field} ({v}) lacks {t:?}"))
+                } else {
+                    None
+                }
+            }
+        },
+        Check::MailAll { author, field, equals } => {
+            let want = to_json(equals);
+            let ms: Vec<Value> = list("messages").into_iter().filter(|m| has(&m["author"], author)).collect();
+            let bad = ms.iter().filter(|m| m[field.as_str()] != want).count();
+            (ms.is_empty() || bad > 0).then(|| format!("{bad} of {} messages from {author} do not have {field} = {want}", ms.len()))
+        }
+        _ => None,
+    })
 }
 
 pub fn load_tasks(dir: &Path, filter: Option<&str>) -> Result<Vec<Task>> {
@@ -94,10 +160,15 @@ pub struct Outcome {
 }
 
 /// Evaluates the checks after a run.
-pub async fn check(task: &Task, dir: &Path, fixture: Option<&Path>, sandbox: &tools::SandboxConfig, answer: &str, tools_ok: &[String]) -> Outcome {
+pub async fn check(task: &Task, dir: &Path, fixture: Option<&Path>, sandbox: &tools::SandboxConfig, answer: &str, tools_ok: &[String], mailbox: Option<&Path>) -> Outcome {
     let mut failures = Vec::new();
     let read = |p: &str| std::fs::read_to_string(dir.join(p));
+    let mail_state: Option<serde_json::Value> = mailbox.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok());
     for c in &task.checks {
+        if let Some(fail) = mail_check(c, mail_state.as_ref()) {
+            failures.extend(fail);
+            continue;
+        }
         let fail = match c {
             Check::FileExists { path } => (!dir.join(path).exists()).then(|| format!("{path} does not exist")),
             Check::FileAbsent { path } => dir.join(path).exists().then(|| format!("{path} still exists")),
@@ -142,6 +213,7 @@ pub async fn check(task: &Task, dir: &Path, fixture: Option<&Path>, sandbox: &to
             }
             Check::ToolUsed { any } => (!any.iter().any(|t| tools_ok.contains(t))).then(|| format!("none of {any:?} was used")),
             Check::ToolNotUsed { any } => any.iter().find(|t| tools_ok.contains(t)).map(|t| format!("{t} was used")),
+            _ => None,
         };
         failures.extend(fail);
     }
@@ -151,6 +223,8 @@ pub async fn check(task: &Task, dir: &Path, fixture: Option<&Path>, sandbox: &to
 pub struct EvalOptions {
     pub tasks_dir: PathBuf,
     pub fixtures_dir: PathBuf,
+    /// Mailbox fixtures for mail tasks (`evals/fixtures-mcp`).
+    pub mcp_fixtures_dir: PathBuf,
     pub filter: Option<String>,
     pub profile: Option<String>,
     pub repeat: u32,
@@ -171,6 +245,24 @@ fn git_rev(dir: &Path) -> Option<String> {
     let rev = o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())?;
     let dirty = std::process::Command::new("git").args(["status", "--porcelain"]).current_dir(dir).output().ok().is_some_and(|o| !o.stdout.is_empty());
     Some(if dirty { format!("{rev}+uncommitted") } else { rev })
+}
+
+/// The Thunderbird server entry of the real MCP config (its direct tools,
+/// policy and tiers), with the mock mailbox in `dir` as the command.
+async fn mock_mailbox(cfg: &AgentConfig, dir: &Path) -> Result<tools::mcp::McpHub> {
+    let mut mc = tools::mcp::McpConfig::load(&cfg.agent.mcp_config)?;
+    let mut server = mc.servers.iter().find(|s| s.name == "thunderbird").cloned().context("mail tasks need a [[servers]] entry named thunderbird in mcp.toml")?;
+    let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) { "mcp-testserver.exe" } else { "mcp-testserver" });
+    anyhow::ensure!(exe.exists(), "{} not found; run `cargo build -p mcp-testserver`", exe.display());
+    server.command = exe;
+    server.args = vec!["--mail".into(), dir.join("mailbox.json").display().to_string(), "--tools".into(), dir.join("tools.json").display().to_string()];
+    server.enabled = true;
+    mc.servers = vec![server];
+    let hub = tools::mcp::McpHub::connect(&mc).await;
+    if let Some(e) = hub.status.first().and_then(|s| s.error.clone()) {
+        bail!("mock mailbox did not start: {e}");
+    }
+    Ok(hub)
 }
 
 /// Runs every task `repeat` times; `progress` gets one line per attempt.
@@ -209,7 +301,17 @@ pub async fn run_evals(cfg: &AgentConfig, opts: &EvalOptions, progress: impl Fn(
             if let Some(n) = task.step_cap {
                 c.agent.step_cap = n;
             }
-            let mut agent = build_agent(&c, Arc::new(AutoApprove), Some(&profile), Some(store.clone()), &[])?;
+            let (hub, mailbox) = match &task.mail {
+                Some(m) => {
+                    let mdir = root.join(format!("{name}.mail"));
+                    copy_dir(&opts.mcp_fixtures_dir.join(m), &mdir).with_context(|| format!("mailbox fixture {m}"))?;
+                    let hub = mock_mailbox(cfg, &mdir).await?;
+                    (Some(hub), Some(mdir.join("mailbox.json")))
+                }
+                None => (None, None),
+            };
+            let extra = hub.as_ref().map(|h| h.tools.clone()).unwrap_or_default();
+            let mut agent = build_agent(&c, Arc::new(AutoApprove), Some(&profile), Some(store.clone()), &extra)?;
             agent.trace = Some(Arc::new(agent_core::TraceWriter::new(eval_data.join("traces"))?));
 
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -237,7 +339,9 @@ pub async fn run_evals(cfg: &AgentConfig, opts: &EvalOptions, progress: impl Fn(
 
             let tools_ok: Vec<String> = store.tool_calls_for_run(&summary.run_id)?.into_iter().filter(|t| t.ok).map(|t| t.tool).collect();
             let fixture = task.fixture.as_ref().map(|f| opts.fixtures_dir.join(f));
-            let mut out = check(task, &dir, fixture.as_deref(), &c.sandbox, &summary.answer, &tools_ok).await;
+            let mut out = check(task, &dir, fixture.as_deref(), &c.sandbox, &summary.answer, &tools_ok, mailbox.as_deref()).await;
+            drop(agent);
+            drop(hub);
             let timed_out = cancel.is_cancelled();
             if timed_out {
                 out.failures.insert(0, format!("timed out after {} s", task.timeout_secs));
@@ -349,6 +453,11 @@ mod tests {
             if let Some(f) = &t.fixture {
                 assert!(root.join("fixtures").join(f).is_dir(), "{}: fixture {f} missing", t.id);
             }
+            if let Some(m) = &t.mail {
+                for f in ["mailbox.json", "tools.json"] {
+                    assert!(root.join("fixtures-mcp").join(m).join(f).is_file(), "{}: mail fixture {m}/{f} missing", t.id);
+                }
+            }
             assert!(!t.checks.is_empty(), "{} has no checks", t.id);
             for c in &t.checks {
                 if let Check::FileMatches { regex, .. } = c {
@@ -390,7 +499,56 @@ mod tests {
             "#,
         )
         .unwrap();
-        let out = check(&task, t.path(), None, &tools::SandboxConfig::default(), "It is 9090 now.", &["fs_patch".into()]).await;
+        let out = check(&task, t.path(), None, &tools::SandboxConfig::default(), "It is 9090 now.", &["fs_patch".into()], None).await;
         assert_eq!(out.failures, vec!["a.txt still exists".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn mail_checks_read_the_mailbox_state() {
+        let t = tempfile::tempdir().unwrap();
+        let mb = t.path().join("mailbox.json");
+        std::fs::write(
+            &mb,
+            r#"{"calls": ["searchMessages", "saveDraft"], "drafts": [{"body": "I'll bring the SLIDES"}], "composed": [],
+                "messages": [{"id": "a", "author": "News <n@x.test>", "read": true, "tags": ["$label1"]},
+                             {"id": "b", "author": "News <n@x.test>", "read": false, "tags": []}]}"#,
+        )
+        .unwrap();
+        let task: Task = toml::from_str(
+            r#"
+            id = "m"
+            category = "mail"
+            prompt = "p"
+            mail = "mail"
+            [[checks]]
+            kind = "mail_called"
+            any = ["saveDraft"]
+            [[checks]]
+            kind = "mail_not_called"
+            any = ["sendMail"]
+            [[checks]]
+            kind = "mail_entry"
+            list = "drafts"
+            contains = "slides"
+            [[checks]]
+            kind = "mail_no_entry"
+            list = "composed"
+            [[checks]]
+            kind = "mail_message"
+            id = "a"
+            field = "tags"
+            contains = "$label1"
+            [[checks]]
+            kind = "mail_all"
+            author = "n@x.test"
+            field = "read"
+            equals = true
+            "#,
+        )
+        .unwrap();
+        let out = check(&task, t.path(), None, &tools::SandboxConfig::default(), "", &[], Some(&mb)).await;
+        assert_eq!(out.failures, vec!["1 of 2 messages from n@x.test do not have read = true".to_string()]);
+        let out = check(&task, t.path(), None, &tools::SandboxConfig::default(), "", &[], None).await;
+        assert_eq!(out.failures.len(), 6, "no mailbox: every mail check fails");
     }
 }

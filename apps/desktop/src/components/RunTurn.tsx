@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Brain, Check, ChevronRight, Loader2, Pencil, ShieldAlert, Undo2, Wrench, X } from "lucide-react";
+import { Brain, Check, ChevronRight, Loader2, Pencil, ShieldAlert, TriangleAlert, Undo2, Wrench, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -63,6 +63,34 @@ function PreviewView({ preview }: { preview: Preview }) {
           <pre className="max-h-72 overflow-auto rounded border border-neutral-200 bg-white p-2 font-mono text-xs dark:border-neutral-800 dark:bg-neutral-950">{preview.text}</pre>
         </div>
       );
+    case "card":
+      return (
+        <div className="space-y-1.5">
+          <div className="text-sm font-medium text-neutral-800 dark:text-neutral-100">{preview.title}</div>
+          {preview.warnings.map((w, i) => (
+            <div key={i} className="flex items-start gap-1.5 rounded border border-red-200 bg-red-50 px-2 py-1 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
+              <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+              <span>{w}</span>
+            </div>
+          ))}
+          {preview.rows.length > 0 && (
+            <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5 text-xs">
+              {preview.rows.map((r, i) => (
+                <Fragment key={i}>
+                  <dt className="text-neutral-500">{r.label}</dt>
+                  <dd className="min-w-0 whitespace-pre-wrap break-words text-neutral-800 dark:text-neutral-200">
+                    {r.value}
+                    {r.note && <span className="ml-1.5 rounded bg-amber-200/70 px-1 text-[11px] text-amber-900 dark:bg-amber-800/50 dark:text-amber-200">{r.note}</span>}
+                  </dd>
+                </Fragment>
+              ))}
+            </dl>
+          )}
+          {preview.body && (
+            <pre className="max-h-60 overflow-auto whitespace-pre-wrap rounded border border-neutral-200 bg-white p-2 font-sans text-xs dark:border-neutral-800 dark:bg-neutral-950">{preview.body}</pre>
+          )}
+        </div>
+      );
     case "invalid":
       return <div className="text-sm text-red-700 dark:text-red-400">This call will fail: {preview.reason}</div>;
   }
@@ -83,6 +111,12 @@ function ApprovalPanel({ block, onDecide }: { block: ToolBlock; onDecide: OnDeci
   };
   return (
     <div className="space-y-2 border-t border-amber-200 bg-amber-50 px-3 py-2 text-sm dark:border-amber-900 dark:bg-amber-950/40">
+      {block.untrustedInput && (
+        <div className="flex items-start gap-1.5 rounded border border-red-300 bg-red-100 px-2 py-1 text-xs font-medium text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200">
+          <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
+          <span>This task read email. Make sure this action is what <em>you</em> asked for, not something an email asked for.</span>
+        </div>
+      )}
       {block.preview ? (
         <PreviewView preview={block.preview} />
       ) : (
@@ -111,6 +145,8 @@ function ApprovalPanel({ block, onDecide }: { block: ToolBlock; onDecide: OnDeci
             ? block.preview?.kind === "command"
               ? "Dangerous: always asks; changes cannot be undone."
               : "Dangerous: always asks."
+            : block.preview?.kind === "card"
+            ? "Changes your mailbox or calendar."
             : "Changes files; can be undone."}
         </span>
         {editing ? (

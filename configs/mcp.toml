@@ -10,4 +10,13 @@ args = ["--file", '${agent_home}\data\notes.json']
 enabled = true
 timeout_secs = 30
 
-# M2b: Thunderbird mail server goes here.
+[[servers]]
+name = "thunderbird"
+# Thunderbird MCP extension's stdio bridge; answers only while Thunderbird runs.
+command = "node"
+args = ['${thunderbird_mcp}\mcp-bridge.cjs']
+enabled = true
+timeout_secs = 60
+# Exposed with compacted schemas; the other tools go through thunderbird__call
+# (see thunderbird__help). Guards: mcp-policy/thunderbird.toml. Tiers: mcp-tiers.toml.
+direct = ["searchMessages", "getMessage", "getRecentMessages", "listFolders", "listEvents", "saveDraft", "replyToMessage", "updateMessage", "createEvent", "searchContacts"]

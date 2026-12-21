@@ -2305,11 +2305,13 @@ name = "mcp-testserver"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "rmcp",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "tools",
 ]
 
@@ -4287,6 +4289,7 @@ dependencies = [
  "ignore",
  "pdf-extract",
  "quick-xml 0.43.0",
+ "regex",
  "rmcp",
  "schemars 1.2.3",
  "serde",

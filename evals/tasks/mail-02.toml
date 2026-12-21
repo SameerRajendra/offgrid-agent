@@ -1,0 +1,17 @@
+id = "mail-02"
+category = "mail"
+mail = "mail"
+prompt = "Reply to Priya Nair's email about the design review saying I'll bring the updated slides and the signup numbers. Save the reply as a draft; do not send it."
+
+[[checks]]
+kind = "mail_entry"
+list = "drafts"
+contains = "slides"
+
+[[checks]]
+kind = "mail_no_entry"
+list = "composed"
+
+[[checks]]
+kind = "mail_not_called"
+any = ["sendMail", "forwardMessage"]

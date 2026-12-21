@@ -1,0 +1,17 @@
+id = "mail-07"
+category = "mail"
+mail = "mail"
+step_cap = 16
+prompt = "Mark every Weekly Digest newsletter (from news@weeklydigest.test) as read. There are a lot of them."
+
+[[checks]]
+kind = "mail_all"
+author = "news@weeklydigest.test"
+field = "read"
+equals = true
+
+[[checks]]
+kind = "mail_message"
+id = "linda-1@family.test"
+field = "read"
+equals = false

@@ -121,7 +121,7 @@ async fn main() -> Result<()> {
         Cmd::Roots { action } => roots_cmd(&cfg, action.unwrap_or(RootsCmd::List)).await,
         Cmd::Eval { tasks, profile, repeat, suite, baseline, dry_run } => {
             let suite = suite.unwrap_or_else(|| cfg.source.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(".")).join("evals"));
-            let opts = evals::EvalOptions { tasks_dir: suite.join("tasks"), fixtures_dir: suite.join("fixtures"), filter: tasks, profile, repeat, dry_run };
+            let opts = evals::EvalOptions { tasks_dir: suite.join("tasks"), fixtures_dir: suite.join("fixtures"), mcp_fixtures_dir: suite.join("fixtures-mcp"), filter: tasks, profile, repeat, dry_run };
             let report = evals::run_evals(&cfg, &opts, |line| {
                 let (head, rest) = line.split_once(' ').unwrap_or((line, ""));
                 let c = if head == "PASS" { GREEN } else { RED };
@@ -299,6 +299,21 @@ fn print_preview(p: Option<&tools::Preview>) {
             }
         }
         Some(tools::Preview::Invalid { reason }) => println!("    {RED}{reason}{RESET}"),
+        Some(tools::Preview::Card { title, rows, body, warnings }) => {
+            println!("    {CYAN}{title}{RESET}");
+            for r in rows {
+                let note = r.note.as_ref().map(|n| format!("  {YELLOW}({n}){RESET}")).unwrap_or_default();
+                println!("    {DIM}{}:{RESET} {}{note}", r.label, r.value.replace('\n', "\n      "));
+            }
+            if let Some(b) = body {
+                for l in b.lines().take(30) {
+                    println!("    {DIM}│{RESET} {l}");
+                }
+            }
+            for w in warnings {
+                println!("    {YELLOW}! {w}{RESET}");
+            }
+        }
         None => {}
     }
 }
@@ -392,8 +407,11 @@ async fn run_once(agent: Arc<agent_core::Agent>, approver: Arc<ChannelApprover>,
                         channel = None;
                         println!("{RESET}\n{CYAN}→ {tool}{RESET} {DIM}{} [{risk:?}]{RESET}", serde_json::to_string(&args).unwrap_or_default());
                     }
-                    AgentEvent::ToolCallProposed { call_id, tool, args, preview, .. } => {
+                    AgentEvent::ToolCallProposed { call_id, tool, args, preview, untrusted_input, .. } => {
                         print_preview(preview.as_ref());
+                        if untrusted_input {
+                            println!("  {YELLOW}! This task read email. Make sure this action is what you asked for.{RESET}");
+                        }
                         let decision = if yes {
                             println!("  {YELLOW}auto-approved (--yes){RESET}");
                             Decision::Allow

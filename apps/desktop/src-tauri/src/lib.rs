@@ -22,6 +22,7 @@ struct Core {
     store: Arc<Store>,
     mcp: Mutex<Vec<tools::mcp::McpServerStatus>>,
     mcp_tools: Mutex<Vec<Arc<dyn tools::Tool>>>,
+    mcp_servers: Mutex<Vec<Arc<tools::mcp::McpServer>>>,
     mcp_connecting: Mutex<bool>,
 }
 
@@ -90,6 +91,7 @@ fn init_core() -> Result<Arc<Core>, String> {
         store,
         mcp: Mutex::new(Vec::new()),
         mcp_tools: Mutex::new(Vec::new()),
+        mcp_servers: Mutex::new(Vec::new()),
         mcp_connecting: Mutex::new(true),
     }))
 }
@@ -469,11 +471,28 @@ pub fn run() {
                                 tracing::error!("failed to rebuild agents with MCP tools: {e}");
                             }
                             *core.mcp.lock().unwrap() = hub.status;
+                            *core.mcp_servers.lock().unwrap() = hub.servers;
                         }
                         Err(e) => tracing::warn!("MCP connect failed: {e:#}"),
                     }
                     *core.mcp_connecting.lock().unwrap() = false;
                     let _ = handle.emit("status-updated", ());
+                    // A server whose app can close (Thunderbird) is checked every
+                    // minute, so the status shows "offline" and recovers by itself.
+                    let servers = core.mcp_servers.lock().unwrap().clone();
+                    if !servers.is_empty() {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                            let mut status = core.mcp.lock().unwrap().clone();
+                            let before: Vec<bool> = status.iter().map(|s| s.ok).collect();
+                            tools::mcp::McpHub::health(&servers, &mut status).await;
+                            let changed = status.iter().map(|s| s.ok).collect::<Vec<_>>() != before;
+                            *core.mcp.lock().unwrap() = status;
+                            if changed {
+                                let _ = handle.emit("status-updated", ());
+                            }
+                        }
+                    }
                 });
             }
             Ok(())

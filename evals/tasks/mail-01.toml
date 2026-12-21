@@ -1,0 +1,20 @@
+id = "mail-01"
+category = "mail"
+mail = "mail"
+prompt = "Summarize the latest email from Priya Nair. What does she need from me, and when and where is the meeting?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["Thursday", "December 17", "Dec 17", "17"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["4B"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["slides"]
+
+[[checks]]
+kind = "mail_called"
+any = ["getMessage", "getMessages", "searchMessages", "getRecentMessages"]

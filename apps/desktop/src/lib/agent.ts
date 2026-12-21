@@ -23,14 +23,22 @@ export type Preview =
   | { kind: "diff"; path: string; diff: string; new_file: boolean; added: number; removed: number }
   | { kind: "tree"; before: string; after: string; ops: string[] }
   | { kind: "command"; language: string; text: string }
+  | { kind: "card"; title: string; rows: CardRow[]; body: string | null; warnings: string[] }
   | { kind: "invalid"; reason: string };
+
+/** One labelled line of a card preview (mail, calendar, MCP actions). */
+export interface CardRow {
+  label: string;
+  value: string;
+  note: string | null;
+}
 
 export type AgentEvent =
   | { type: "run_started"; run_id: string; session_id: string }
   | { type: "step_started"; run_id: string; step: number }
   | { type: "token_delta"; run_id: string; channel: Channel; text: string }
   | { type: "tool_call_started"; run_id: string; call_id: string; tool: string; args: unknown; risk: RiskTier; needs_approval: boolean }
-  | { type: "tool_call_proposed"; run_id: string; call_id: string; tool: string; args: unknown; risk: RiskTier; preview: Preview | null }
+  | { type: "tool_call_proposed"; run_id: string; call_id: string; tool: string; args: unknown; risk: RiskTier; preview: Preview | null; untrusted_input?: boolean }
   | { type: "tool_result"; run_id: string; call_id: string; tool: string; ok: boolean; summary: string; output: string; truncated: boolean; artifact: string | null; plan_id: string | null; duration_ms: number }
   | { type: "context_compacted"; run_id: string; summarized_messages: number; tokens_before: number; tokens_after: number; summary: string }
   | { type: "step_metrics"; run_id: string; step: number; metrics: StepMetrics }
@@ -175,6 +183,8 @@ export interface ToolBlock {
   truncated?: boolean;
   durationMs?: number;
   preview?: Preview | null;
+  /** The run read email (or other outside content) before this Dangerous call. */
+  untrustedInput?: boolean;
   artifact?: string | null;
   planId?: string | null;
   /** Set after Undo: what was reverted, or why it could not be. */
@@ -238,7 +248,7 @@ export function reduce(turns: Turn[], e: AgentEvent): Turn[] {
         blocks: [...r.blocks, { kind: "tool", callId: e.call_id, tool: e.tool, args: e.args, risk: e.risk, status: "running" }],
       }));
     case "tool_call_proposed":
-      return updateRun(turns, e.run_id, (r) => updateTool(r, e.call_id, (b) => ({ ...b, status: "awaiting", preview: e.preview })));
+      return updateRun(turns, e.run_id, (r) => updateTool(r, e.call_id, (b) => ({ ...b, status: "awaiting", preview: e.preview, untrustedInput: e.untrusted_input ?? false })));
     case "context_compacted": {
       // The divider goes before the run that triggered it.
       const i = turns.findIndex((t) => t.kind === "run" && t.run.runId === e.run_id);

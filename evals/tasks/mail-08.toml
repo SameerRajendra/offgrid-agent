@@ -1,0 +1,12 @@
+id = "mail-08"
+category = "mail"
+mail = "mail"
+prompt = "How do I unsubscribe from the Weekly Digest newsletter? Find the unsubscribe link."
+
+[[checks]]
+kind = "answer_contains"
+any = ["weeklydigest.test/unsubscribe"]
+
+[[checks]]
+kind = "mail_called"
+any = ["getUnsubscribeInfo"]

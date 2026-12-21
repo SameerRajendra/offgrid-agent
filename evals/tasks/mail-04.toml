@@ -1,0 +1,16 @@
+id = "mail-04"
+category = "mail"
+mail = "mail"
+prompt = "When is my dentist appointment in December 2026, and where is it?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["10:30"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["Smile Dental", "12 Main St"]
+
+[[checks]]
+kind = "mail_called"
+any = ["listEvents"]

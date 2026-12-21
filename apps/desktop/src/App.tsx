@@ -201,7 +201,7 @@ export default function App() {
             <Dot ok={status.sandbox_ok} label="sandbox" />
             {status.mcp_connecting && <span className="text-neutral-400">mcp: connecting…</span>}
             {status.mcp.map((m) => (
-              <Dot key={m.name} ok={m.ok} label={`mcp: ${m.name}`} title={m.ok ? m.tools.join(", ") : (m.error ?? "")} />
+              <Dot key={m.name} ok={m.ok} label={m.ok || m.tools.length === 0 ? `mcp: ${m.name}` : `${m.name}: offline`} title={m.ok ? `${m.tools.length} tools` : (m.error ?? "")} />
             ))}
           </>
         )}

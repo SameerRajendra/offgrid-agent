@@ -312,13 +312,18 @@ impl Store {
     }
 
     pub fn tool_calls_for_run(&self, run_id: &str) -> Result<Vec<ToolCallRow>> {
+        self.query_tool_calls("SELECT run_id, call_id, session_id, step, tool, args, risk, decision, ok, summary, artifact, plan_id, duration_ms, ts FROM tool_calls WHERE run_id = ?1 ORDER BY ts", run_id)
+    }
+
+    pub fn tool_calls_for_session(&self, session_id: &str) -> Result<Vec<ToolCallRow>> {
+        self.query_tool_calls("SELECT run_id, call_id, session_id, step, tool, args, risk, decision, ok, summary, artifact, plan_id, duration_ms, ts FROM tool_calls WHERE session_id = ?1 ORDER BY ts", session_id)
+    }
+
+    fn query_tool_calls(&self, sql: &str, key: &str) -> Result<Vec<ToolCallRow>> {
         let conn = self.conn();
-        let mut st = conn.prepare(
-            "SELECT run_id, call_id, session_id, step, tool, args, risk, decision, ok, summary, artifact, plan_id, duration_ms, ts
-             FROM tool_calls WHERE run_id = ?1 ORDER BY ts",
-        )?;
+        let mut st = conn.prepare(sql)?;
         let rows = st
-            .query_map([run_id], |r| {
+            .query_map([key], |r| {
                 Ok(ToolCallRow {
                     run_id: r.get(0)?,
                     call_id: r.get(1)?,

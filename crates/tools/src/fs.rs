@@ -268,12 +268,29 @@ impl Tool for FsStat {
                 out.push(format!("size: {} ({} bytes)", human_size(md.len()), md.len()));
                 if md.len() <= MAX_READ_BYTES
                     && !crate::extract::is_document(&path)
-                    && let Ok(b) = std::fs::read(&path)
+                    && let Ok(mut f) = std::fs::File::open(&path)
                 {
-                    if looks_binary(&b) {
+                    use std::io::Read;
+                    let mut buf = [0u8; 8192];
+                    let n = f.read(&mut buf).unwrap_or(0);
+                    if looks_binary(&buf[..n]) {
                         out.push("content: binary".into());
                     } else {
-                        out.push(format!("lines: {}", String::from_utf8_lossy(&b).lines().count()));
+                        let mut lines = buf[..n].iter().filter(|&&b| b == b'\n').count();
+                        let mut total = n;
+                        let mut last = (n > 0).then(|| buf[n - 1]);
+                        while let Ok(k) = f.read(&mut buf) {
+                            if k == 0 {
+                                break;
+                            }
+                            lines += buf[..k].iter().filter(|&&b| b == b'\n').count();
+                            total += k;
+                            last = Some(buf[k - 1]);
+                        }
+                        if total > 0 && last != Some(b'\n') {
+                            lines += 1;
+                        }
+                        out.push(format!("lines: {lines}"));
                     }
                 }
             }

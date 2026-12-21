@@ -63,7 +63,7 @@ export default function App() {
     try {
       const s = await api.loadSession(id);
       setSession(s.info);
-      setTurns(historyToTurns(s.messages));
+      setTurns(historyToTurns(s.messages, s.tool_calls, s.plans));
       setActiveRun(null);
       setError(null);
     } catch (e) {
@@ -118,6 +118,19 @@ export default function App() {
       unlisten?.();
     };
   }, [refreshSessions]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    api.onStatusUpdated(refreshStatus).then((u) => {
+      if (disposed) u();
+      else unlisten = u;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [refreshStatus]);
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "end" });
@@ -177,6 +190,7 @@ export default function App() {
           <>
             <Dot ok={status.backend_up && status.model_available} label={status.model ?? "no model"} title={status.error ?? status.backend_url ?? ""} />
             <Dot ok={status.sandbox_ok} label="sandbox" />
+            {status.mcp_connecting && <span className="text-neutral-400">mcp: connecting…</span>}
             {status.mcp.map((m) => (
               <Dot key={m.name} ok={m.ok} label={`mcp: ${m.name}`} title={m.ok ? m.tools.join(", ") : (m.error ?? "")} />
             ))}

@@ -16,11 +16,12 @@ use tokio_util::sync::CancellationToken;
 
 struct Core {
     cfg: AgentConfig,
-    /// One agent per sampling profile (fast, think, …); they share the approver.
-    agents: HashMap<String, Arc<Agent>>,
+    /// One agent per sampling profile (fast, think, …); rebuilt once MCP connects.
+    agents: Mutex<HashMap<String, Arc<Agent>>>,
     approver: Arc<ChannelApprover>,
     store: Arc<Store>,
-    mcp: Vec<tools::mcp::McpServerStatus>,
+    mcp: Mutex<Vec<tools::mcp::McpServerStatus>>,
+    mcp_connecting: Mutex<bool>,
 }
 
 struct SessionEntry {
@@ -29,30 +30,47 @@ struct SessionEntry {
 }
 
 struct AppState {
-    core: Result<Core, String>,
+    core: Result<Arc<Core>, String>,
     sessions: Mutex<HashMap<String, SessionEntry>>,
     runs: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl AppState {
-    fn core(&self) -> Result<&Core, String> {
+    fn core(&self) -> Result<&Arc<Core>, String> {
         self.core.as_ref().map_err(|e| format!("agent not configured: {e}"))
     }
 }
 
-fn init_core() -> Result<Core, String> {
+fn build_agents(
+    cfg: &AgentConfig,
+    approver: &Arc<ChannelApprover>,
+    store: &Arc<Store>,
+    extra: &[Arc<dyn tools::Tool>],
+) -> Result<HashMap<String, Arc<Agent>>, String> {
+    let mut agents = HashMap::new();
+    for name in cfg.profiles.keys() {
+        let agent = build_agent(cfg, approver.clone(), Some(name), Some(store.clone()), extra).map_err(|e| format!("{e:#}"))?;
+        agents.insert(name.clone(), Arc::new(agent));
+    }
+    Ok(agents)
+}
+
+fn init_core() -> Result<Arc<Core>, String> {
     let path = AgentConfig::find_default().ok_or("configs/agent.toml not found (set AGENT_CONFIG)")?;
     let cfg = AgentConfig::load(&path).map_err(|e| format!("{e:#}"))?;
     let approver = Arc::new(ChannelApprover::new());
     let store = Arc::new(cfg.open_store().map_err(|e| format!("{e:#}"))?);
-    // One set of MCP server processes, shared by every profile's agent.
-    let hub = tauri::async_runtime::block_on(cfg.connect_mcp()).map_err(|e| format!("{e:#}"))?;
-    let mut agents = HashMap::new();
-    for name in cfg.profiles.keys() {
-        let agent = build_agent(&cfg, approver.clone(), Some(name), Some(store.clone()), &hub.tools).map_err(|e| format!("{e:#}"))?;
-        agents.insert(name.clone(), Arc::new(agent));
-    }
-    Ok(Core { cfg, agents, approver, store, mcp: hub.status })
+    // Start with built-in tools immediately; MCP servers connect in the background
+    // so a slow or hanging server never delays window startup.
+    let agents = build_agents(&cfg, &approver, &store, &[])?;
+    Ok(Arc::new(Core {
+        cfg,
+        agents: Mutex::new(agents),
+        approver,
+        store,
+        mcp: Mutex::new(Vec::new()),
+        mcp_connecting: Mutex::new(true),
+    }))
 }
 
 #[derive(Serialize)]
@@ -82,7 +100,7 @@ impl Core {
 fn start_session(state: State<'_, AppState>, profile: Option<String>) -> Result<SessionInfo, String> {
     let core = state.core()?;
     let profile = profile.unwrap_or_else(|| core.cfg.agent.profile.clone());
-    if !core.agents.contains_key(&profile) {
+    if !core.agents.lock().unwrap().contains_key(&profile) {
         return Err(format!("unknown profile {profile:?}"));
     }
     let session = Session { auto_approve_writes: core.cfg.agent.auto_approve_writes, ..Session::new() };
@@ -97,7 +115,7 @@ fn send_message(app: AppHandle, state: State<'_, AppState>, session_id: String, 
     let core = state.core()?;
     let (session, session_profile) = entry(&state, core, &session_id)?;
     let profile = profile.unwrap_or(session_profile);
-    let agent = core.agents.get(&profile).cloned().ok_or_else(|| format!("unknown profile {profile:?}"))?;
+    let agent = core.agents.lock().unwrap().get(&profile).cloned().ok_or_else(|| format!("unknown profile {profile:?}"))?;
     let run_id = new_run_id();
     let cancel = CancellationToken::new();
     state.runs.lock().unwrap().insert(run_id.clone(), cancel.clone());
@@ -137,7 +155,7 @@ fn entry(state: &AppState, core: &Core, session_id: &str) -> Result<(Arc<AsyncMu
     }
     let row = core.store.get_session(session_id).map_err(|e| format!("{e:#}"))?.ok_or_else(|| format!("no session {session_id}"))?;
     let session = Session::load(&core.store, session_id).map_err(|e| format!("{e:#}"))?.ok_or_else(|| format!("no session {session_id}"))?;
-    let profile = if core.agents.contains_key(&row.profile) { row.profile } else { core.cfg.agent.profile.clone() };
+    let profile = if core.agents.lock().unwrap().contains_key(&row.profile) { row.profile } else { core.cfg.agent.profile.clone() };
     let e = SessionEntry { profile: profile.clone(), session: Arc::new(AsyncMutex::new(session)) };
     let s = e.session.clone();
     sessions.insert(session_id.to_string(), e);
@@ -155,6 +173,8 @@ struct LoadedSession {
     info: SessionInfo,
     title: String,
     messages: Vec<ChatMessage>,
+    tool_calls: Vec<store::ToolCallRow>,
+    plans: Vec<store::PlanRow>,
 }
 
 #[tauri::command]
@@ -163,7 +183,9 @@ async fn load_session(state: State<'_, AppState>, session_id: String) -> Result<
     let (session, profile) = entry(&state, core, &session_id)?;
     let s = session.lock().await;
     let title = core.store.get_session(&session_id).ok().flatten().map(|r| r.title).unwrap_or_default();
-    Ok(LoadedSession { info: core.info(&s.id, &profile, s.auto_approve_writes), title, messages: s.history.clone() })
+    let tool_calls = core.store.tool_calls_for_session(&session_id).unwrap_or_default();
+    let plans = core.store.plans_for_session(&session_id).unwrap_or_default();
+    Ok(LoadedSession { info: core.info(&s.id, &profile, s.auto_approve_writes), title, messages: s.history.clone(), tool_calls, plans })
 }
 
 #[tauri::command]
@@ -190,7 +212,7 @@ async fn set_auto_approve(state: State<'_, AppState>, session_id: String, on: bo
 async fn undo_plan(state: State<'_, AppState>, plan_id: String) -> Result<String, String> {
     let core = state.core()?;
     let store = core.store.clone();
-    let roots = core.agents.values().next().ok_or("no agent")?.roots.clone();
+    let roots = core.agents.lock().unwrap().values().next().ok_or("no agent")?.roots.clone();
     tauri::async_runtime::spawn_blocking(move || tools::journal::undo_plan(&store, &roots, &plan_id))
         .await
         .map_err(|e| e.to_string())?
@@ -259,6 +281,7 @@ struct Status {
     profiles: Vec<String>,
     default_profile: Option<String>,
     mcp: Vec<tools::mcp::McpServerStatus>,
+    mcp_connecting: bool,
 }
 
 #[tauri::command]
@@ -278,6 +301,7 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
                 profiles: vec![],
                 default_profile: None,
                 mcp: vec![],
+                mcp_connecting: false,
             });
         }
     };
@@ -297,7 +321,8 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
         workspace: Some(core.cfg.workspace.path.display().to_string()),
         profiles: core.cfg.profiles.keys().cloned().collect(),
         default_profile: Some(core.cfg.agent.profile.clone()),
-        mcp: core.mcp.clone(),
+        mcp: core.mcp.lock().unwrap().clone(),
+        mcp_connecting: *core.mcp_connecting.lock().unwrap(),
     })
 }
 
@@ -305,11 +330,33 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
 pub fn run() {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let core = init_core();
+    let core_bg = core.as_ref().ok().cloned();
     if let Err(e) = &core {
         tracing::error!("agent init failed: {e}");
     }
     tauri::Builder::default()
         .manage(AppState { core, sessions: Mutex::default(), runs: Mutex::default() })
+        .setup(move |app| {
+            if let Some(core) = core_bg {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    match core.cfg.connect_mcp().await {
+                        Ok(hub) => {
+                            if let Ok(new_agents) = build_agents(&core.cfg, &core.approver, &core.store, &hub.tools) {
+                                *core.agents.lock().unwrap() = new_agents;
+                            } else {
+                                tracing::error!("failed to rebuild agents with MCP tools");
+                            }
+                            *core.mcp.lock().unwrap() = hub.status;
+                        }
+                        Err(e) => tracing::warn!("MCP connect failed: {e:#}"),
+                    }
+                    *core.mcp_connecting.lock().unwrap() = false;
+                    let _ = handle.emit("status-updated", ());
+                });
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![start_session,
             send_message,
             approve_tool,

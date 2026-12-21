@@ -1,11 +1,85 @@
 //! Undo journal: every file change is recorded in the store before it is
 //! made, grouped in a plan, so the whole plan can be reverted later.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use store::{JournalEntry, Store};
 
 use crate::AllowedRoots;
+
+const SHA256_PREFIX: &str = "sha256:";
+
+/// Returns `"sha256:<hex>"` for `bytes`.
+pub(crate) fn sha256_tag(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut s = String::with_capacity(SHA256_PREFIX.len() + 64);
+    s.push_str(SHA256_PREFIX);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Computes a content fingerprint (`"sha256:<hex>"`) for a file or directory
+/// tree without following symlinks or Windows junctions.
+pub(crate) fn fingerprint_tag(path: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if is_link(&meta) {
+        return Err(format!("{} is a symlink or junction", path.display()));
+    }
+    if meta.is_file() {
+        let mut f = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finalize();
+        let mut s = String::with_capacity(SHA256_PREFIX.len() + 64);
+        s.push_str(SHA256_PREFIX);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        return Ok(s);
+    }
+    if meta.is_dir() {
+        let mut rows = Vec::new();
+        collect_tree_hashes(path, path, &mut rows)?;
+        rows.sort();
+        return Ok(sha256_tag(rows.join("\n").as_bytes()));
+    }
+    Err(format!("{} is neither a regular file nor a folder", path.display()))
+}
+
+fn collect_tree_hashes(root: &Path, dir: &Path, rows: &mut Vec<String>) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+        let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("cannot stat {}: {e}", p.display()))?;
+        if is_link(&meta) {
+            return Err(format!("{} is a symlink or junction", p.display()));
+        }
+        if meta.is_dir() {
+            rows.push(format!("d:{rel}"));
+            collect_tree_hashes(root, &p, rows)?;
+        } else if meta.is_file() {
+            let fp = fingerprint_tag(&p)?;
+            rows.push(format!("f:{rel}:{}:{fp}", meta.len()));
+        } else {
+            return Err(format!("{} is neither a regular file nor a folder", p.display()));
+        }
+    }
+    Ok(())
+}
 
 /// Records one plan's steps as they are carried out.
 pub struct Recorder<'a> {
@@ -155,17 +229,7 @@ pub fn write_with_journal(
         rollback(&rec);
         return Err(format!("cannot write {}: {e}", path.display()));
     }
-    let after = match store.artifacts().put_bytes(new) {
-        Ok(h) => h,
-        Err(e) => {
-            match old {
-                Some(prev) => { let _ = std::fs::write(path, prev); }
-                None => { let _ = std::fs::remove_file(path); }
-            }
-            rollback(&rec);
-            return Err(err(e));
-        }
-    };
+    let after = sha256_tag(new);
     rec.done(seq, Some(&after)).map_err(err)?;
     rec.finish("applied").map_err(err)?;
     Ok(Some(rec.plan_id))
@@ -203,8 +267,13 @@ pub fn undo_plan(store: &Store, roots: &AllowedRoots, plan_id: &str) -> Result<S
             "write" => {
                 let now = std::fs::read(&dst).map_err(|_| format!("{} no longer exists; not undoing", e.dst))?;
                 if let Some(after) = &e.after {
-                    let wrote = store.artifacts().get_bytes(after).map_err(|e| e.to_string())?;
-                    if now != wrote {
+                    let unchanged = if after.starts_with(SHA256_PREFIX) {
+                        sha256_tag(&now) == *after
+                    } else {
+                        let wrote = store.artifacts().get_bytes(after).map_err(|e| e.to_string())?;
+                        now == wrote
+                    };
+                    if !unchanged {
                         return Err(format!("{} was changed after the agent wrote it; not undoing", e.dst));
                     }
                 }
@@ -220,8 +289,17 @@ pub fn undo_plan(store: &Store, roots: &AllowedRoots, plan_id: &str) -> Result<S
                 }
             }
             "copy" => {
-                if !dst.exists() {
-                    return Err(format!("{} is no longer there; not undoing", e.dst));
+                let meta = std::fs::symlink_metadata(&dst).map_err(|_| format!("{} is no longer there; not undoing", e.dst))?;
+                if is_link(&meta) {
+                    return Err(format!("{} was replaced by a symlink or junction; not undoing", e.dst));
+                }
+                if let Some(after) = &e.after
+                    && after.starts_with(SHA256_PREFIX)
+                {
+                    let cur = fingerprint_tag(&dst).map_err(|err| format!("{} cannot be verified ({err}); not undoing", e.dst))?;
+                    if cur != *after {
+                        return Err(format!("{} was changed after the agent copied it; not undoing", e.dst));
+                    }
                 }
             }
             other => return Err(format!("unknown journal op {other}")),

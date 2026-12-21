@@ -143,6 +143,7 @@ struct StepOutput {
     calls: Vec<ToolCall>,
     usage: Usage,
     timings: Timings,
+    finish_reason: Option<String>,
 }
 
 enum StepError {
@@ -268,8 +269,10 @@ impl Agent {
             self.push(session, ChatMessage::assistant((!answer.is_empty()).then(|| answer.clone()), out.calls.clone()));
             if out.calls.is_empty() {
                 last_answer = answer;
-                self.write_trace(&run, steps, &out.timings, None, 0, "answer");
-                break (RunStatus::Done, None);
+                let truncated = out.finish_reason.as_deref() == Some("length");
+                self.write_trace(&run, steps, &out.timings, None, 0, if truncated { "length" } else { "answer" });
+                let err = truncated.then(|| "response was cut off at max_tokens".to_string());
+                break (RunStatus::Done, err);
             }
 
             let mut tool_ms = 0u64;
@@ -434,7 +437,7 @@ impl Agent {
                     run.emit(AgentEvent::TokenDelta { run_id: run.run_id.clone(), channel, text });
                 }
                 Some(Ok(BackendEvent::ToolCall(c))) => calls.push(c),
-                Some(Ok(BackendEvent::Done { usage, timings, .. })) => return Ok(StepOutput { answer, thinking, calls, usage, timings }),
+                Some(Ok(BackendEvent::Done { usage, timings, finish_reason })) => return Ok(StepOutput { answer, thinking, calls, usage, timings, finish_reason }),
             }
         }
     }
@@ -1038,5 +1041,22 @@ mod tests {
         assert_eq!(seen.len(), 1, "only the dangerous call asked");
         assert_eq!(seen[0].tool, "danger");
         assert!(!ran.load(Ordering::SeqCst), "denied by the script");
+    }
+
+    #[tokio::test]
+    async fn truncated_reply_reports_length_error() {
+        let mock = Mock::new(vec![vec![
+            answer("partial answer"),
+            BackendEvent::Done { usage: Usage::default(), timings: Timings::default(), finish_reason: Some("length".into()) },
+        ]]);
+        let f = fixture(mock, Arc::new(AutoApprove), None, 4);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let sum = f.agent.run(&mut s, "hi", &tx, CancellationToken::new()).await;
+        assert_eq!(sum.status, RunStatus::Done);
+        assert_eq!(sum.answer, "partial answer");
+        assert!(sum.error.as_deref().unwrap_or("").contains("max_tokens"), "{:?}", sum.error);
+        let rows = trace_lines(&f.traces);
+        assert_eq!(rows[0]["outcome"], "length");
     }
 }

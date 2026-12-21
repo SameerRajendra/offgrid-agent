@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::journal::{Recorder, copy_recursive, move_entry, undo_plan};
+use crate::journal::{Recorder, copy_recursive, fingerprint_tag, move_entry, undo_plan};
 use crate::{AllowedRoots, Preview, RiskTier, Tool, ToolCtx, ToolResult, parse_args, schema_of};
 
 const MAX_OPS: usize = 500;
@@ -406,7 +406,8 @@ fn apply(ctx: &ToolCtx, summary: &str, steps: &[Step]) -> Result<String, String>
                 Err(e2) => format!("{what}. Rolling back the {i} steps already done also failed: {e2}. Plan {} is partly applied.", rec.plan_id),
             });
         }
-        rec.done(seq, None).map_err(err)?;
+        let after = if s.op == "copy" { fingerprint_tag(&s.dst).ok() } else { None };
+        rec.done(seq, after.as_deref()).map_err(err)?;
     }
     rec.finish("applied").map_err(err)?;
     Ok(rec.plan_id)
@@ -669,6 +670,19 @@ mod tests {
         assert_eq!(snapshot(&ws), original);
         let plans = st.conn().query_row("SELECT status FROM plans", [], |r| r.get::<_, String>(0)).unwrap();
         assert_eq!(plans, "rolled_back");
+    }
+
+    #[tokio::test]
+    async fn undo_copy_refuses_when_copied_dir_changed() {
+        let (_t, ctx, st) = setup();
+        let ws = ctx.roots.workspace();
+        let r = FsOrganize.execute(json!({"ops":[{"op":"copy","from":"inbox","to":"backup"}]}), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        let plan_id = r.plan_id.unwrap();
+        std::fs::write(ws.join("backup/notes.txt"), "edited by user").unwrap();
+        let err = undo_plan(&st, &ctx.roots, &plan_id).unwrap_err();
+        assert!(err.contains("changed after"), "{err}");
+        assert_eq!(std::fs::read_to_string(ws.join("backup/notes.txt")).unwrap(), "edited by user");
     }
 
     #[tokio::test]

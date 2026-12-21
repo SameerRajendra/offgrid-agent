@@ -66,10 +66,41 @@ export interface ChatMessage {
   tool_calls?: StoredToolCall[];
   tool_call_id?: string | null;
 }
+export interface ToolCallRow {
+  run_id: string;
+  call_id: string;
+  session_id: string;
+  step: number;
+  tool: string;
+  args: unknown;
+  risk: RiskTier | null;
+  decision: string;
+  ok: boolean;
+  summary: string;
+  artifact: string | null;
+  plan_id: string | null;
+  duration_ms: number;
+  ts: string;
+}
+
+export interface PlanRow {
+  id: string;
+  kind: string;
+  session_id: string | null;
+  run_id: string | null;
+  call_id: string | null;
+  summary: string;
+  status: string;
+  created_at: string;
+  undone_at: string | null;
+}
+
 export interface LoadedSession {
   info: SessionInfo;
   title: string;
   messages: ChatMessage[];
+  tool_calls?: ToolCallRow[];
+  plans?: PlanRow[];
 }
 
 export interface McpServerStatus {
@@ -91,6 +122,7 @@ export interface Status {
   profiles: string[];
   default_profile: string | null;
   mcp: McpServerStatus[];
+  mcp_connecting?: boolean;
 }
 
 export const api = {
@@ -105,6 +137,7 @@ export const api = {
   cancelRun: (runId: string) => invoke<boolean>("cancel_run", { runId }),
   getStatus: () => invoke<Status>("get_status"),
   onEvent: (cb: (e: AgentEvent) => void): Promise<UnlistenFn> => listen<AgentEvent>("agent-event", (e) => cb(e.payload)),
+  onStatusUpdated: (cb: () => void): Promise<UnlistenFn> => listen("status-updated", () => cb()),
 };
 
 export type Decision = "allow" | "deny" | "edit";
@@ -237,8 +270,17 @@ export function markUndo(turns: Turn[], planId: string, undo: { ok: boolean; mes
 const SUMMARY_RE = /^<conversation_summary>([\s\S]*?)<\/conversation_summary>\s*([\s\S]*)$/;
 const WRAP_RE = /^<tool_output\b([^>]*)>\n?([\s\S]*?)\n?<\/tool_output>$/;
 
-/** Rebuilds the conversation view from a stored session's messages. */
-export function historyToTurns(messages: ChatMessage[]): Turn[] {
+/** Rebuilds the conversation view from a stored session's messages and metadata. */
+export function historyToTurns(messages: ChatMessage[], toolCalls: ToolCallRow[] = [], plans: PlanRow[] = []): Turn[] {
+  const byCallId = new Map<string, ToolCallRow[]>();
+  for (const tc of toolCalls) {
+    const q = byCallId.get(tc.call_id);
+    if (q) q.push(tc);
+    else byCallId.set(tc.call_id, [tc]);
+  }
+  const planById = new Map<string, PlanRow>();
+  for (const p of plans) planById.set(p.id, p);
+
   const turns: Turn[] = [];
   let run: RunView | null = null;
   const flush = () => {
@@ -263,16 +305,35 @@ export function historyToTurns(messages: ChatMessage[]): Turn[] {
     const r: RunView = run;
     if (m.role === "assistant") {
       if (m.content?.trim()) r.blocks.push({ kind: "text", channel: "answer", text: m.content });
-      for (const c of m.tool_calls ?? []) r.blocks.push({ kind: "tool", callId: c.id, tool: c.name, args: c.args, risk: null, status: "ok" });
+      for (const c of m.tool_calls ?? []) {
+        const meta = byCallId.get(c.id)?.shift();
+        const plan = meta?.plan_id ? planById.get(meta.plan_id) : undefined;
+        r.blocks.push({
+          kind: "tool",
+          callId: c.id,
+          tool: c.name,
+          args: meta ? meta.args : c.args,
+          risk: meta?.risk ?? null,
+          status: meta ? (meta.ok ? "ok" : "error") : "ok",
+          summary: meta?.summary,
+          durationMs: meta?.duration_ms,
+          artifact: meta?.artifact ?? null,
+          truncated: meta ? meta.artifact != null : false,
+          planId: meta?.plan_id ?? null,
+          undo: plan?.status === "undone" ? { ok: true, message: plan.summary } : undefined,
+        });
+      }
     } else if (m.role === "tool") {
       const w = WRAP_RE.exec((m.content ?? "").trim());
       const ok = w ? !/ok="false"/.test(w[1]) : true;
       const output = w ? w[2] : (m.content ?? "");
-      const b = r.blocks.find((x): x is ToolBlock => x.kind === "tool" && x.callId === m.tool_call_id);
+      const b = [...r.blocks].reverse().find((x): x is ToolBlock => x.kind === "tool" && x.callId === m.tool_call_id);
       if (b) {
-        b.status = ok ? "ok" : "error";
+        if (b.summary === undefined) {
+          b.status = ok ? "ok" : "error";
+          b.summary = output.split("\n").find((l) => l.trim())?.slice(0, 120);
+        }
         b.output = output;
-        b.summary = output.split("\n").find((l) => l.trim())?.slice(0, 120);
       }
     }
   });

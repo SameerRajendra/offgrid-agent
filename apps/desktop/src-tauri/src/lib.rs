@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use agent_core::{Agent, AgentConfig, AgentEvent, ChannelApprover, Decision, Session, SessionRow, Store, build_agent, new_run_id};
+use agent_core::{Agent, AgentConfig, AgentEvent, AllowedRootEntry, ChannelApprover, Decision, Session, SessionRow, Store, build_agent, new_run_id};
 use backends::ChatMessage;
 use backends::{Backend, LlamaServerBackend};
 use serde::{Deserialize, Serialize};
@@ -16,12 +16,22 @@ use tokio_util::sync::CancellationToken;
 
 struct Core {
     cfg: AgentConfig,
-    /// One agent per sampling profile (fast, think, …); rebuilt once MCP connects.
+    /// One agent per sampling profile (fast, think, …); rebuilt when MCP connects or roots change.
     agents: Mutex<HashMap<String, Arc<Agent>>>,
     approver: Arc<ChannelApprover>,
     store: Arc<Store>,
     mcp: Mutex<Vec<tools::mcp::McpServerStatus>>,
+    mcp_tools: Mutex<Vec<Arc<dyn tools::Tool>>>,
     mcp_connecting: Mutex<bool>,
+}
+
+impl Core {
+    fn rebuild_agents(&self) -> Result<(), String> {
+        let extra = self.mcp_tools.lock().unwrap().clone();
+        let new_agents = build_agents(&self.cfg, &self.approver, &self.store, &extra)?;
+        *self.agents.lock().unwrap() = new_agents;
+        Ok(())
+    }
 }
 
 struct SessionEntry {
@@ -69,6 +79,7 @@ fn init_core() -> Result<Arc<Core>, String> {
         approver,
         store,
         mcp: Mutex::new(Vec::new()),
+        mcp_tools: Mutex::new(Vec::new()),
         mcp_connecting: Mutex::new(true),
     }))
 }
@@ -264,6 +275,61 @@ fn cancel_run(state: State<'_, AppState>, run_id: String) -> bool {
 }
 
 #[tauri::command]
+fn list_allowed_roots(state: State<'_, AppState>) -> Result<Vec<AllowedRootEntry>, String> {
+    let core = state.core()?;
+    core.cfg.allowed_root_entries(&core.store).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn add_allowed_root(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<Vec<AllowedRootEntry>, String> {
+    let core = state.core()?;
+    core.cfg.add_allowed_root(&core.store, &path).map_err(|e| format!("{e:#}"))?;
+    core.rebuild_agents()?;
+    let _ = app.emit("status-updated", ());
+    core.cfg.allowed_root_entries(&core.store).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn remove_allowed_root(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<Vec<AllowedRootEntry>, String> {
+    let core = state.core()?;
+    let key = dunce::canonicalize(path.trim()).map(|p| p.display().to_string()).unwrap_or_else(|_| path.trim().to_string());
+    let removed = core.store.remove_allowed_root(&key).map_err(|e| format!("{e:#}"))?
+        || core.store.remove_allowed_root(path.trim()).map_err(|e| format!("{e:#}"))?;
+    if !removed {
+        return Err(format!("{key} is not a user-added folder (config roots are edited in agent.toml)"));
+    }
+    core.rebuild_agents()?;
+    let _ = app.emit("status-updated", ());
+    core.cfg.allowed_root_entries(&core.store).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn pick_folder() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select a folder the agent may access (reads auto, edits always ask)'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }",
+        ]);
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let out = cmd.output().await.map_err(|e| format!("cannot open folder picker: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!path.is_empty()).then_some(path))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("native folder picker is only implemented on Windows; type the path directly".into())
+    }
+}
+
+#[tauri::command]
 fn set_backend(_backend_id: String) -> Result<(), String> {
     Err("switching backends is not supported yet (configured in configs/agent.toml); planned with the server manager in M3".into())
 }
@@ -282,6 +348,7 @@ struct Status {
     default_profile: Option<String>,
     mcp: Vec<tools::mcp::McpServerStatus>,
     mcp_connecting: bool,
+    allowed_roots: Vec<AllowedRootEntry>,
 }
 
 #[tauri::command]
@@ -302,6 +369,7 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
                 default_profile: None,
                 mcp: vec![],
                 mcp_connecting: false,
+                allowed_roots: vec![],
             });
         }
     };
@@ -310,6 +378,7 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
         Ok(h) => (true, h.model_available, None),
         Err(e) => (false, false, Some(e.to_string())),
     };
+    let allowed_roots = core.cfg.allowed_root_entries(&core.store).unwrap_or_default();
     Ok(Status {
         configured: true,
         error,
@@ -323,6 +392,7 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
         default_profile: Some(core.cfg.agent.profile.clone()),
         mcp: core.mcp.lock().unwrap().clone(),
         mcp_connecting: *core.mcp_connecting.lock().unwrap(),
+        allowed_roots,
     })
 }
 
@@ -342,10 +412,9 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     match core.cfg.connect_mcp().await {
                         Ok(hub) => {
-                            if let Ok(new_agents) = build_agents(&core.cfg, &core.approver, &core.store, &hub.tools) {
-                                *core.agents.lock().unwrap() = new_agents;
-                            } else {
-                                tracing::error!("failed to rebuild agents with MCP tools");
+                            *core.mcp_tools.lock().unwrap() = hub.tools;
+                            if let Err(e) = core.rebuild_agents() {
+                                tracing::error!("failed to rebuild agents with MCP tools: {e}");
                             }
                             *core.mcp.lock().unwrap() = hub.status;
                         }
@@ -368,7 +437,11 @@ pub fn run() {
             delete_session,
             set_auto_approve,
             undo_plan,
-            list_plans
+            list_plans,
+            list_allowed_roots,
+            add_allowed_root,
+            remove_allowed_root,
+            pick_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -110,6 +110,13 @@ export interface McpServerStatus {
   error: string | null;
 }
 
+export interface AllowedRootEntry {
+  path: string;
+  source: "config" | "user";
+  is_workspace: boolean;
+  exists: boolean;
+}
+
 export interface Status {
   configured: boolean;
   error: string | null;
@@ -123,6 +130,7 @@ export interface Status {
   default_profile: string | null;
   mcp: McpServerStatus[];
   mcp_connecting?: boolean;
+  allowed_roots?: AllowedRootEntry[];
 }
 
 export const api = {
@@ -136,6 +144,10 @@ export const api = {
   undoPlan: (planId: string) => invoke<string>("undo_plan", { planId }),
   cancelRun: (runId: string) => invoke<boolean>("cancel_run", { runId }),
   getStatus: () => invoke<Status>("get_status"),
+  listAllowedRoots: () => invoke<AllowedRootEntry[]>("list_allowed_roots"),
+  addAllowedRoot: (path: string) => invoke<AllowedRootEntry[]>("add_allowed_root", { path }),
+  removeAllowedRoot: (path: string) => invoke<AllowedRootEntry[]>("remove_allowed_root", { path }),
+  pickFolder: () => invoke<string | null>("pick_folder"),
   onEvent: (cb: (e: AgentEvent) => void): Promise<UnlistenFn> => listen<AgentEvent>("agent-event", (e) => cb(e.payload)),
   onStatusUpdated: (cb: () => void): Promise<UnlistenFn> => listen("status-updated", () => cb()),
 };

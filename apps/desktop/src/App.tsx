@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Brain, RefreshCw, Scissors, Send, Square } from "lucide-react";
+import { Brain, FolderOpen, RefreshCw, Scissors, Send, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { FoldersPanel } from "@/components/FoldersPanel";
 import { RunTurn } from "@/components/RunTurn";
 import { SessionList } from "@/components/SessionList";
-import { api, historyToTurns, markUndo, reduce, type Decision, type SessionInfo, type SessionRow, type Status, type StepMetricsRow, type Turn } from "@/lib/agent";
+import { api, historyToTurns, markUndo, reduce, type AllowedRootEntry, type Decision, type SessionInfo, type SessionRow, type Status, type StepMetricsRow, type Turn } from "@/lib/agent";
 import { cn } from "@/lib/utils";
 
 function Dot({ ok, label, title }: { ok: boolean; label: string; title?: string }) {
@@ -47,6 +48,7 @@ export default function App() {
   const [activeRun, setActiveRun] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [thinking, setThinking] = useState(false);
+  const [foldersOpen, setFoldersOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const finished = useRef(new Set<string>());
@@ -119,12 +121,19 @@ export default function App() {
     };
   }, [refreshSessions]);
 
+  const updateRoots = (next: AllowedRootEntry[]) => {
+    setStatus((s) => (s ? { ...s, allowed_roots: next } : s));
+  };
+
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     api.onStatusUpdated(refreshStatus).then((u) => {
       if (disposed) u();
-      else unlisten = u;
+      else {
+        unlisten = u;
+        refreshStatus();
+      }
     });
     return () => {
       disposed = true;
@@ -198,6 +207,18 @@ export default function App() {
         )}
         <span className="ml-auto" />
         <MetricsStrip m={lastMetrics} />
+        {status?.configured && (
+          <Button
+            variant={foldersOpen ? "default" : "ghost"}
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs"
+            title="Manage folders the agent's native file tools can access"
+            onClick={() => setFoldersOpen((v) => !v)}
+          >
+            <FolderOpen className="size-3.5" />
+            {(status.allowed_roots?.length ?? 1)} folder{(status.allowed_roots?.length ?? 1) === 1 ? "" : "s"}
+          </Button>
+        )}
         <Button variant="ghost" size="icon" className="size-7" title="Refresh status" onClick={refreshStatus}>
           <RefreshCw />
         </Button>
@@ -208,6 +229,9 @@ export default function App() {
           </label>
         )}
       </header>
+      {foldersOpen && status?.configured && (
+        <FoldersPanel roots={status.allowed_roots ?? []} onChange={updateRoots} onClose={() => setFoldersOpen(false)} />
+      )}
 
       <main className="flex-1 overflow-y-auto">
         <div className="mx-auto max-w-3xl px-4 py-4">

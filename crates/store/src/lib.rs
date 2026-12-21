@@ -165,6 +165,27 @@ impl Store {
         Ok(self.conn().execute("DELETE FROM sessions WHERE id = ?1", [id])? > 0)
     }
 
+    // ------------------------------------------------------------ allowed roots
+
+    pub fn list_allowed_roots(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT path FROM allowed_roots ORDER BY added_at ASC, path ASC")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Saves an extra allowed folder. Returns `false` if it was already stored.
+    pub fn add_allowed_root(&self, path: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .execute("INSERT OR IGNORE INTO allowed_roots (path, added_at) VALUES (?1, ?2)", params![path, Utc::now().to_rfc3339()])?
+            > 0)
+    }
+
+    pub fn remove_allowed_root(&self, path: &str) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM allowed_roots WHERE path = ?1", [path])? > 0)
+    }
+
     // ------------------------------------------------------------ messages
 
     /// Stores `msg` at position `seq` (0-based) and bumps the session's updated_at.
@@ -653,5 +674,18 @@ mod tests {
         s.set_plan_status(&p, "undone").unwrap();
         assert!(s.get_plan(&p).unwrap().unwrap().undone_at.is_some());
         assert_eq!(s.plans_for_session("s_1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn allowed_roots_crud() {
+        let (_t, s) = store();
+        assert!(s.list_allowed_roots().unwrap().is_empty());
+        assert!(s.add_allowed_root(r"D:\Docs").unwrap());
+        assert!(!s.add_allowed_root(r"D:\Docs").unwrap());
+        assert!(s.add_allowed_root(r"D:\Projects").unwrap());
+        assert_eq!(s.list_allowed_roots().unwrap(), vec![r"D:\Docs", r"D:\Projects"]);
+        assert!(s.remove_allowed_root(r"D:\Docs").unwrap());
+        assert!(!s.remove_allowed_root(r"D:\Docs").unwrap());
+        assert_eq!(s.list_allowed_roots().unwrap(), vec![r"D:\Projects"]);
     }
 }

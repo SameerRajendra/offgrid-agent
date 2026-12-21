@@ -53,6 +53,11 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Manage folders the native file tools may access (shell/python stay in the workspace).
+    Roots {
+        #[command(subcommand)]
+        action: Option<RootsCmd>,
+    },
     /// Check the backend, the model, the sandbox distro and the workspace.
     Health,
     /// Run the offline eval suite (evals/tasks) headless, every call approved.
@@ -77,6 +82,16 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum RootsCmd {
+    /// List the workspace and extra allowed folders.
+    List,
+    /// Allow native file tools to access an additional folder.
+    Add { path: String },
+    /// Remove a previously added folder (config roots are edited in agent.toml).
+    Remove { path: String },
+}
+
 fn load_config(path: Option<PathBuf>) -> Result<AgentConfig> {
     let p = path.or_else(AgentConfig::find_default).context("no config: pass --config or set AGENT_CONFIG")?;
     AgentConfig::load(&p)
@@ -94,6 +109,7 @@ async fn main() -> Result<()> {
             chat(&cfg, prompt.join(" "), yes, profile, session).await
         }
         Cmd::Sessions { limit } => sessions(&cfg, limit),
+        Cmd::Roots { action } => roots_cmd(&cfg, action.unwrap_or(RootsCmd::List)),
         Cmd::Eval { tasks, profile, repeat, suite, baseline, dry_run } => {
             let suite = suite.unwrap_or_else(|| cfg.source.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(".")).join("evals"));
             let opts = evals::EvalOptions { tasks_dir: suite.join("tasks"), fixtures_dir: suite.join("fixtures"), filter: tasks, profile, repeat, dry_run };
@@ -116,7 +132,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Undo { plan_id } => {
             let store = cfg.open_store()?;
-            let roots = tools::AllowedRoots::new(&cfg.workspace.path, &cfg.workspace.extra_roots, &cfg.sandbox.mount)?;
+            let extra = cfg.effective_extra_roots(Some(&store));
+            let roots = tools::AllowedRoots::new(&cfg.workspace.path, &extra, &cfg.sandbox.mount)?;
             match tools::journal::undo_plan(&store, &roots, &plan_id) {
                 Ok(msg) => {
                     println!("{GREEN}✓{RESET} {msg}");
@@ -126,6 +143,36 @@ async fn main() -> Result<()> {
                     println!("{RED}✗{RESET} {e}");
                     anyhow::bail!("{e}")
                 }
+            }
+        }
+    }
+}
+
+fn roots_cmd(cfg: &AgentConfig, action: RootsCmd) -> Result<()> {
+    let store = cfg.open_store()?;
+    match action {
+        RootsCmd::List => {
+            for r in cfg.allowed_root_entries(&store)? {
+                let kind = if r.is_workspace { "workspace" } else if r.source == "config" { "config" } else { "added" };
+                let missing = if r.exists { "" } else { " (missing)" };
+                let c = if r.exists { GREEN } else { RED };
+                println!("{c}{kind:<10}{RESET} {}{RED}{missing}{RESET}", r.path);
+            }
+            Ok(())
+        }
+        RootsCmd::Add { path } => {
+            let canon = cfg.add_allowed_root(&store, &path)?;
+            println!("{GREEN}✓{RESET} added {canon} (reads are auto; writes outside the workspace always ask; shell/python stay in workspace)");
+            Ok(())
+        }
+        RootsCmd::Remove { path } => {
+            let key = dunce::canonicalize(path.trim()).map(|p| p.display().to_string()).unwrap_or_else(|_| path.trim().to_string());
+            if store.remove_allowed_root(&key)? || store.remove_allowed_root(path.trim())? {
+                println!("{GREEN}✓{RESET} removed {key}");
+                Ok(())
+            } else {
+                println!("{RED}✗{RESET} {key} is not a user-added folder (config roots are edited in agent.toml)");
+                anyhow::bail!("{key} not found in user-added folders")
             }
         }
     }
@@ -163,7 +210,13 @@ async fn health(cfg: &AgentConfig) -> Result<()> {
     println!("workspace  {} {}", if ws { format!("{GREEN}ok{RESET}") } else { format!("{RED}missing{RESET}") }, cfg.workspace.path.display());
     println!("traces     {}", cfg.traces_dir().display());
     match cfg.open_store() {
-        Ok(st) => println!("store      {GREEN}ok{RESET} {} ({} sessions)", cfg.data.dir.join("agent.db").display(), st.list_sessions(10_000)?.len()),
+        Ok(st) => {
+            let extra = cfg.effective_extra_roots(Some(&st));
+            if !extra.is_empty() {
+                println!("extra      {} allowed folder(s)", extra.len());
+            }
+            println!("store      {GREEN}ok{RESET} {} ({} sessions)", cfg.data.dir.join("agent.db").display(), st.list_sessions(10_000)?.len());
+        }
         Err(e) => println!("store      {RED}error{RESET} {e:#}"),
     }
     match cfg.connect_mcp().await {

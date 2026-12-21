@@ -123,6 +123,13 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE journal ADD COLUMN after TEXT;
     CREATE INDEX plans_session ON plans(session_id);
     "#,
+    // v3: extra allowed folders added at runtime (merged with agent.toml's extra_roots).
+    r#"
+    CREATE TABLE allowed_roots (
+        path     TEXT PRIMARY KEY,
+        added_at TEXT NOT NULL
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

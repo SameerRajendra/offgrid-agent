@@ -18,7 +18,7 @@ use tools::{AllowedRoots, ToolRegistry};
 
 pub use agent_loop::{Agent, LoopSettings, LoopState, RunSummary, Session, new_run_id};
 pub use approver::{ApprovalRequest, Approver, AutoApprove, ChannelApprover, Decision, DenyAll};
-pub use config::AgentConfig;
+pub use config::{AgentConfig, AllowedRootEntry};
 pub use events::{AgentEvent, RunStatus, StepMetrics};
 pub use prompt::PromptBuilder;
 pub use store::{SessionRow, Store};
@@ -40,7 +40,8 @@ pub fn build_agent(
     for t in extra {
         tools.register(t.clone());
     }
-    let roots = AllowedRoots::new(&cfg.workspace.path, &cfg.workspace.extra_roots, &cfg.sandbox.mount)
+    let extra_roots = cfg.effective_extra_roots(store.as_deref());
+    let roots = AllowedRoots::new(&cfg.workspace.path, &extra_roots, &cfg.sandbox.mount)
         .with_context(|| format!("workspace {} must exist", cfg.workspace.path.display()))?;
     let template = std::fs::read_to_string(&cfg.agent.system_prompt).with_context(|| format!("reading {}", cfg.agent.system_prompt.display()))?;
     let roots_list = roots.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ");

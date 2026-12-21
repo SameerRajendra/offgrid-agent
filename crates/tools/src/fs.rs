@@ -602,6 +602,7 @@ impl Tool for FsDuplicates {
             if total_groups > max_groups {
                 out.push(format!("\n… {} more groups not shown (raise max_groups to see them)", total_groups - max_groups));
             }
+            out.push("\nTo remove extra copies, keep one file per group and pass the others to fs_trash (Recycle Bin). Identical files inside installers, driver packages or app folders are often all needed; do not remove those.".into());
             ToolResult::ok(out.join("\n"), summary)
         })
         .await

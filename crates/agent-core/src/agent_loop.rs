@@ -511,8 +511,18 @@ impl Agent {
         if !needs_approval {
             return Ok((tool, D::Auto, Some(risk), call.args.clone()));
         }
-        run.to(LoopState::AwaitingApproval);
         let preview = tool.preview(&call.args, ctx).await;
+        // A call its own preview shows cannot work is not put to the user: the
+        // model gets the reason at once and can correct the call (approving or
+        // denying it would only fail, and a denial tells the model not to retry).
+        if let Some(tools::Preview::Invalid { reason }) = &preview {
+            return Err((
+                ToolResult::err(format!("{reason}. The call was not run (the user was not asked); correct it and try again.")),
+                D::Refused,
+                Some(risk),
+            ));
+        }
+        run.to(LoopState::AwaitingApproval);
         run.emit(AgentEvent::ToolCallProposed {
             run_id: run.run_id.clone(),
             call_id: call.id.clone(),
@@ -984,6 +994,23 @@ mod tests {
             self.seen.lock().unwrap().push(req);
             self.answers.lock().unwrap().pop_front().unwrap_or(Decision::Deny { reason: None })
         }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_cannot_work_goes_back_to_the_model_unasked() {
+        let mock = Mock::new(vec![
+            vec![call("w1", "fs_patch", json!({"path":"README.md","old_text":"no such text","new_text":"x"})), done()],
+            vec![answer("ok"), done()],
+        ]);
+        let ap = Arc::new(Scripted::default());
+        let f = fixture(mock, ap.clone(), None, 8);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "change the README", &tx, CancellationToken::new()).await;
+        assert_eq!(r.status, RunStatus::Done);
+        assert!(ap.seen.lock().unwrap().is_empty(), "the user must not be asked");
+        let out = s.history[2].content.as_deref().unwrap();
+        assert!(out.contains("not run") && out.contains("correct it"), "{out}");
     }
 
     #[tokio::test]

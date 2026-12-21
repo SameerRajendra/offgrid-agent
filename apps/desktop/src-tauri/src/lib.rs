@@ -49,6 +49,16 @@ impl AppState {
     fn core(&self) -> Result<&Arc<Core>, String> {
         self.core.as_ref().map_err(|e| format!("agent not configured: {e}"))
     }
+
+    /// Changing sandbox mounts restarts the WSL distro, which kills any command
+    /// a run has in flight there, so it waits until no run is active.
+    fn ensure_no_runs(&self) -> Result<(), String> {
+        if self.runs.lock().unwrap().is_empty() {
+            Ok(())
+        } else {
+            Err("A task is running. Changing sandbox folders restarts the sandbox, so wait for it to finish or stop it first.".into())
+        }
+    }
 }
 
 fn build_agents(
@@ -298,6 +308,9 @@ async fn remove_allowed_root(app: AppHandle, state: State<'_, AppState>, path: S
         .list_sandbox_mounts()
         .map(|ms| ms.iter().any(|m| m.path == key || m.path == path.trim()))
         .unwrap_or(false);
+    if had_mount {
+        state.ensure_no_runs()?;
+    }
     let removed = core.store.remove_allowed_root(&key).map_err(|e| format!("{e:#}"))?
         || core.store.remove_allowed_root(path.trim()).map_err(|e| format!("{e:#}"))?;
     if !removed {
@@ -323,6 +336,7 @@ async fn set_sandbox_mount(app: AppHandle, state: State<'_, AppState>, path: Str
         "rw" => Some(false),
         other => return Err(format!("invalid sandbox mount mode {other:?} (use off, ro or rw)")),
     };
+    state.ensure_no_runs()?;
     core.cfg.set_sandbox_mount(&core.store, &path, ro).await.map_err(|e| format!("{e:#}"))?;
     core.rebuild_agents()?;
     let _ = app.emit("status-updated", ());
@@ -442,6 +456,12 @@ pub fn run() {
             if let Some(core) = core_bg {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
+                    // First, before MCP's slower start: this may restart the
+                    // distro, which would kill a run started in the meantime.
+                    let mounts = core.cfg.effective_sandbox_mounts(Some(&core.store));
+                    if let Err(e) = tools::shell::ensure_sandbox_automount(&core.cfg.sandbox, &mounts).await {
+                        tracing::warn!("could not sync WSL automount setting: {e}");
+                    }
                     match core.cfg.connect_mcp().await {
                         Ok(hub) => {
                             *core.mcp_tools.lock().unwrap() = hub.tools;
@@ -453,10 +473,6 @@ pub fn run() {
                         Err(e) => tracing::warn!("MCP connect failed: {e:#}"),
                     }
                     *core.mcp_connecting.lock().unwrap() = false;
-                    let mounts = core.cfg.effective_sandbox_mounts(Some(&core.store));
-                    if let Err(e) = tools::shell::ensure_sandbox_automount(&core.cfg.sandbox, &mounts).await {
-                        tracing::warn!("could not sync WSL automount setting: {e}");
-                    }
                     let _ = handle.emit("status-updated", ());
                 });
             }

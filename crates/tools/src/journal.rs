@@ -151,11 +151,46 @@ pub(crate) fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Moves `src` to `dst`, falling back to copy + remove across drives.
+/// Moves `src` to `dst` (which must not exist). Only a move to another drive,
+/// which `rename` cannot do, falls back to copy + remove; any other rename error
+/// (file in use, access denied) is returned as is, so nothing is half-moved.
 pub(crate) fn move_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::rename(src, dst).or_else(|_| {
-        copy_recursive(src, dst)?;
-        if std::fs::symlink_metadata(src)?.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if is_cross_device(&e) => copy_then_remove(src, dst),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_cross_device(e: &std::io::Error) -> bool {
+    // ERROR_NOT_SAME_DEVICE (17) on Windows; std maps it (and EXDEV) to CrossesDevices.
+    e.kind() == std::io::ErrorKind::CrossesDevices || (cfg!(windows) && e.raw_os_error() == Some(17))
+}
+
+fn remove_any(p: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(p)?.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }
+}
+
+/// Cross-drive move. On failure the destination copy is removed again, and the
+/// source is only deleted once it could be set aside in one step (a rename on
+/// its own drive fails while anything inside is in use), so a locked file
+/// leaves the source whole instead of half-deleted.
+fn copy_then_remove(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Err(e) = copy_recursive(src, dst) {
+        let _ = remove_any(dst);
+        return Err(e);
+    }
+    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let aside = src.with_file_name(format!(".{name}.agent-moving-{}", std::process::id()));
+    if let Err(e) = std::fs::rename(src, &aside) {
+        let _ = remove_any(dst);
+        return Err(e);
+    }
+    remove_any(&aside).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("copied to {} but could not finish removing the original (left at {}): {e}", dst.display(), aside.display()),
+        )
     })
 }
 
@@ -223,8 +258,14 @@ pub fn write_with_journal(
         }
     };
     if let Err(e) = std::fs::write(path, new) {
-        if let Some(prev) = old {
-            let _ = std::fs::write(path, prev);
+        match old {
+            Some(prev) => {
+                let _ = std::fs::write(path, prev);
+            }
+            // The file did not exist: don't leave an empty or partial one behind.
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
         }
         rollback(&rec);
         return Err(format!("cannot write {}: {e}", path.display()));

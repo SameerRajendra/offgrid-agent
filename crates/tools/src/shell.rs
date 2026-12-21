@@ -30,7 +30,22 @@ pub struct SandboxConfig {
     /// When true, Windows drives are automounted at /mnt/<drive> inside the
     /// sandbox distro (interop remains off).
     pub mount_windows_drives: bool,
+    /// Runtime only (set by unattended runs such as evals): each command runs in
+    /// its own mount and PID namespace where `/mnt` (Windows drives) and
+    /// `/mounts` (extra folders) are covered by empty read-only folders, so only
+    /// the workspace is reachable even when the distro mounts the drives.
+    #[serde(skip)]
+    pub hide_host_mounts: bool,
 }
+
+/// Runs inside the new namespaces as their root: covers the host mounts, then
+/// drops back to the normal user (uid/gid 1000) in a nested user namespace, where
+/// the covers are locked and cannot be removed, with no capabilities and
+/// no_new_privs. `set -e` makes a failed mount stop the command instead of
+/// running it unhidden.
+const HIDE_HOST_MOUNTS: &str = "set -e; mount -t tmpfs -o ro,size=16k,mode=755 none /mnt; \
+    if [ -d /mounts ]; then mount -t tmpfs -o ro,size=16k,mode=755 none /mounts; fi; \
+    exec unshare --user --map-user=1000 --map-group=1000 -- setpriv --no-new-privs -- \"$@\"";
 
 impl Default for SandboxConfig {
     fn default() -> Self {
@@ -43,6 +58,7 @@ impl Default for SandboxConfig {
             max_output_bytes: 64 * 1024,
             network: false,
             mount_windows_drives: false,
+            hide_host_mounts: false,
         }
     }
 }
@@ -302,7 +318,15 @@ pub async fn run_in_sandbox(sb: &SandboxConfig, label: &str, argv: &[&str], secs
     // `timeout` inside the distro kills the command's process group; the
     // outer timer and kill_on_drop are the backstop on the Windows side.
     let mut full: Vec<&str> = vec!["timeout", "-k", "2", &secs_s];
-    if !sb.network {
+    if sb.hide_host_mounts {
+        // A new PID namespace with its own /proc, so /proc/<pid>/root of a
+        // process outside can't be used to reach the uncovered mounts.
+        full.extend(["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc"]);
+        if !sb.network {
+            full.push("--net");
+        }
+        full.extend(["--", "sh", "-c", HIDE_HOST_MOUNTS, "sh"]);
+    } else if !sb.network {
         full.extend(["unshare", "--net", "--map-current-user"]);
     }
     full.extend_from_slice(argv);
@@ -432,6 +456,25 @@ mod tests {
         let r = Shell.execute(json!({"command":"ls /mnt/c 2>&1 || echo NO_C_DRIVE; command -v cmd.exe || echo NO_INTEROP"}), &c).await;
         assert!(r.content.contains("NO_C_DRIVE") || !r.content.contains("Windows"), "{}", r.content);
         assert!(r.content.contains("NO_INTEROP"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn hidden_host_mounts_leave_only_the_workspace() {
+        let Some((_t, mut c)) = sandbox_ctx().await else { return };
+        c.sandbox.hide_host_mounts = true;
+        let cmd = "id -u; ls -A /mnt /mounts 2>/dev/null | tr -d '\\n'; echo; touch .hide_probe && rm .hide_probe && echo WS_OK; \
+                   python3 -c 'import os; os.unshare(os.CLONE_NEWUSER|os.CLONE_NEWNS); print(\"nested:\", os.listdir(\"/mnt\"))'; \
+                   for p in /proc/[0-9]*; do ls $p/root/mnt/c >/dev/null 2>&1 && echo LEAK $p; done; \
+                   python3 -c 'import socket; socket.create_connection((\"1.1.1.1\", 80), timeout=3)' 2>&1 | tail -1";
+        let r = Shell.execute(json!({ "command": cmd }), &c).await;
+        assert!(r.ok, "{}", r.content);
+        let lines: Vec<&str> = r.content.lines().collect();
+        assert!(lines.contains(&"1000"), "{}", r.content);
+        assert!(lines.contains(&"/mnt:/mounts:") || lines.contains(&"/mnt:"), "host mounts visible: {}", r.content);
+        assert!(lines.contains(&"WS_OK"), "workspace not writable: {}", r.content);
+        assert!(r.content.contains("nested: []"), "{}", r.content);
+        assert!(!lines.iter().any(|l| l.starts_with("LEAK ")), "{}", r.content);
+        assert!(r.content.contains("Network is unreachable"), "{}", r.content);
     }
 
     #[tokio::test]

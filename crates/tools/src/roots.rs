@@ -1,7 +1,7 @@
 //! Allowed roots: every path a native file tool touches is canonicalized
 //! (resolving `..`, symlinks and junctions) and must stay under a root.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum PathError {
@@ -11,6 +11,67 @@ pub enum PathError {
     NotFound(String),
     #[error("invalid path: {0}")]
     Invalid(String),
+    #[error("{0} is a device, not a file or folder: nothing is stored there and moving files to it does not delete them. To delete files, use fs_trash (Recycle Bin)")]
+    Device(String),
+    #[error("{0} is on a network share or network drive; the agent works offline and only uses local disks")]
+    Network(String),
+}
+
+/// True for paths that would reach the network: UNC shares (`\\host\share`),
+/// verbatim/device namespaces that are not a local drive, and mapped network drives.
+/// Checked before anything touches the path, since even opening a UNC path makes
+/// Windows connect (and authenticate) to that host.
+fn is_network_path(p: &Path) -> bool {
+    let s = p.as_os_str().to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/') {
+        // Only `\\?\C:\...` (a verbatim local drive) is allowed among `\\`-prefixed paths.
+        let verbatim_disk = b.len() >= 6 && b[2] == b'?' && matches!(b[3], b'\\' | b'/') && b[4].is_ascii_alphabetic() && b[5] == b':';
+        if !verbatim_disk {
+            return true;
+        }
+    }
+    match p.components().next() {
+        Some(Component::Prefix(pre)) => match pre.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(_) | Prefix::Verbatim(_) => true,
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => drive_is_remote(d),
+        },
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn drive_is_remote(letter: u8) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    let root: Vec<u16> = format!("{}:\\", letter as char).encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn drive_is_remote(_letter: u8) -> bool {
+    false
+}
+
+/// True for paths that name a device rather than a place on disk: Unix
+/// `/dev`, `/proc` and `/sys` paths (models reach for `/dev/null` to "delete"),
+/// the Windows device namespace (`\\.\`), and reserved Windows names such as
+/// `NUL` or `con.txt` in any component.
+fn is_device_path(s: &str) -> bool {
+    let unix = s.replace('\\', "/");
+    if ["/dev", "/proc", "/sys"].iter().any(|d| unix == *d || unix.starts_with(&format!("{d}/"))) {
+        return true;
+    }
+    let lower = unix.to_ascii_lowercase();
+    if lower.starts_with("//./") || lower.starts_with("//?/globalroot") {
+        return true;
+    }
+    unix.split('/').any(|part| {
+        let stem = part.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -78,9 +139,20 @@ impl AllowedRoots {
     /// Relative paths, `/workspace/...` (the sandbox view) and drive-less
     /// rooted paths like `/docs` resolve against the workspace.
     fn candidate(&self, input: &str) -> Result<PathBuf, PathError> {
+        let p = self.candidate_inner(input)?;
+        if is_network_path(&p) {
+            return Err(PathError::Network(input.trim().to_string()));
+        }
+        Ok(p)
+    }
+
+    fn candidate_inner(&self, input: &str) -> Result<PathBuf, PathError> {
         let s = input.trim();
         if s.is_empty() || s.contains('\0') {
             return Err(PathError::Invalid(input.to_string()));
+        }
+        if is_device_path(s) {
+            return Err(PathError::Device(s.to_string()));
         }
         let ws = self.workspace();
         if !self.sandbox_mount.is_empty() {
@@ -126,6 +198,10 @@ impl AllowedRoots {
     }
 
     fn check(&self, canonical: PathBuf, input: &str) -> Result<PathBuf, PathError> {
+        // A local link (junction, symlink) can still point at a share.
+        if is_network_path(&canonical) {
+            return Err(PathError::Network(input.to_string()));
+        }
         if self.allow_all || self.roots.iter().any(|r| canonical.starts_with(r)) {
             Ok(canonical)
         } else {
@@ -224,6 +300,33 @@ mod tests {
         let (_t, r) = setup();
         assert!(r.resolve_new("sub/new/file.txt").is_ok());
         assert!(r.resolve_new("../secret/new.txt").is_err());
+    }
+
+    #[test]
+    fn device_paths_are_refused_with_a_hint() {
+        let (_t, r) = setup();
+        let r = r.with_allow_all(true);
+        for p in ["/dev/null", "/dev", "\\dev\\null", "/proc/self/mem", "NUL", "nul.txt", "out/CON", "COM1", r"\\.\PhysicalDrive0", "//./nul"] {
+            let e = r.resolve_new(p).unwrap_err();
+            assert!(matches!(e, PathError::Device(_)), "{p}: {e:?}");
+            assert!(e.to_string().contains("fs_trash"), "{p}: {e}");
+        }
+        for ok in ["devices/a.txt", "/workspace/dev/x.txt", "Console.txt", "null.txt", "COMx", "com10.txt", "nuller/a"] {
+            assert!(!matches!(r.resolve_new(ok), Err(PathError::Device(_))), "{ok} wrongly treated as a device");
+        }
+    }
+
+    #[test]
+    fn network_paths_are_refused_even_with_allow_all() {
+        let (_t, r) = setup();
+        let r = r.with_allow_all(true);
+        for p in [r"\\example.invalid\share\x.txt", "//example.invalid/share/x.txt", r"\\?\UNC\example.invalid\share\x", r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x"] {
+            assert!(matches!(r.resolve_existing(p), Err(PathError::Network(_))), "{p}: {:?}", r.resolve_existing(p));
+            assert!(matches!(r.resolve_new(p), Err(PathError::Network(_))), "{p}");
+        }
+        // a verbatim local drive path is still fine
+        let ws = r.workspace().display().to_string();
+        assert!(r.resolve_existing(&format!(r"\\?\{ws}")).is_ok());
     }
 
     #[test]

@@ -203,6 +203,9 @@ pub async fn run_evals(cfg: &AgentConfig, opts: &EvalOptions, progress: impl Fn(
             c.workspace.path = dir.clone();
             c.workspace.extra_roots.clear();
             c.sandbox.mount = format!("{}/.evals/{run_id}/{name}", cfg.sandbox.mount.trim_end_matches('/'));
+            // Approvals are automatic here, so commands must not reach the Windows
+            // drives or extra folders the distro may mount: only the task folder.
+            c.sandbox.hide_host_mounts = true;
             if let Some(n) = task.step_cap {
                 c.agent.step_cap = n;
             }
@@ -300,7 +303,7 @@ pub fn report(run_id: &str, cfg: &AgentConfig, profile: &str, rev: Option<&str>,
     }
     let mut md = format!(
         "# Eval run {run_id}\n\n\
-         - Date: {}\n- Model: `{}` via {} ({})\n- Profile: {profile}\n- Commit: {}\n- Context: {} tokens · step cap {} · approvals: all allowed (headless) · sandbox network: {}\n- Total wall time: {:.1} min\n\n\
+         - Date: {}\n- Model: `{}` via {} ({})\n- Profile: {profile}\n- Commit: {}\n- Context: {} tokens · step cap {} · approvals: all allowed (headless) · sandbox network: {} · host drives hidden\n- Total wall time: {:.1} min\n\n\
          ## Summary\n\n| Category | Passed | Rate | Mean steps | Mean tokens | Mean wall |\n|---|---|---|---|---|---|\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M"),
         cfg.backend.model,

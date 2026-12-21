@@ -441,7 +441,7 @@ impl Tool for FsOrganize {
         "fs_organize"
     }
     fn description(&self) -> &'static str {
-        "Create folders and move, rename or copy files and folders as one plan. The user sees the folder tree before and after and approves once; the whole plan can be undone. Never overwrites or deletes."
+        "Create folders and move, rename or copy files and folders as one plan. The user sees the folder tree before and after and approves once; the whole plan can be undone. Never overwrites or deletes: to delete files use fs_trash, not a move to /dev/null or NUL."
     }
     fn parameters(&self) -> Value {
         schema_of::<FsOrganizeArgs>()
@@ -652,6 +652,7 @@ mod tests {
             (json!({"ops":[{"op":"move","from":"inbox/a.pdf","to":"keep.txt"}]}), "already exists"),
             (json!({"ops":[{"op":"move","from":"inbox/a.pdf","to":"x/"},{"op":"move","from":"inbox/a.pdf","to":"y/"}]}), "does not exist"),
             (json!({"ops":[{"op":"rename","from":"notes.txt","to":"n.txt"}]}), "did you mean inbox/notes.txt?"),
+            (json!({"ops":[{"op":"move","from":"inbox/a.pdf","to":"/dev/null"}]}), "use fs_trash"),
             (json!({"ops":[{"op":"move","from":"inbox","to":"inbox/sub"}]}), "inside itself"),
             (json!({"ops":[{"op":"move","from":"../outside","to":"x"}]}), "op 1"),
             (json!({"ops":[{"op":"delete","to":"keep.txt"}]}), "unknown op"),
@@ -699,6 +700,24 @@ mod tests {
         assert!(!FsTrash.execute(json!({"paths":["."]}), &ctx).await.ok);
         assert!(!FsTrash.execute(json!({"paths":["nope.txt"]}), &ctx).await.ok);
         assert!(matches!(FsTrash.preview(&json!({"paths":["keep.txt"]}), &ctx).await, Some(Preview::Tree { .. })));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn moving_a_file_in_use_fails_cleanly() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_t, ctx, st) = setup();
+        let ws = ctx.roots.workspace().to_path_buf();
+        // Readers allowed but not rename/delete, as many programs hold an open file:
+        // a copy would succeed, the rename and the delete fail.
+        const FILE_SHARE_READ: u32 = 1;
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(ws.join("inbox/a.pdf")).unwrap();
+        let r = FsOrganize.execute(json!({"ops":[{"op":"move","from":"inbox/a.pdf","to":"inbox/pics/"}]}), &ctx).await;
+        drop(lock);
+        assert!(!r.ok, "{}", r.content);
+        assert!(ws.join("inbox/a.pdf").exists(), "source must stay");
+        assert!(!ws.join("inbox/pics/a.pdf").exists(), "no copy may be left behind");
+        let _ = st;
     }
 
     #[cfg(windows)]

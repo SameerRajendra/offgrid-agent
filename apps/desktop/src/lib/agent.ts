@@ -235,7 +235,7 @@ export function reduce(turns: Turn[], e: AgentEvent): Turn[] {
     case "tool_call_started":
       return updateRun(turns, e.run_id, (r) => ({
         ...r,
-        blocks: [...r.blocks, { kind: "tool", callId: e.call_id, tool: e.tool, args: e.args, risk: e.risk, status: e.needs_approval ? "awaiting" : "running" }],
+        blocks: [...r.blocks, { kind: "tool", callId: e.call_id, tool: e.tool, args: e.args, risk: e.risk, status: "running" }],
       }));
     case "tool_call_proposed":
       return updateRun(turns, e.run_id, (r) => updateTool(r, e.call_id, (b) => ({ ...b, status: "awaiting", preview: e.preview })));

@@ -1,0 +1,32 @@
+id = "org-03"
+category = "organize"
+fixture = "reports"
+prompt = "Move the 2025 reports (files in reports/ whose names start with 2025-) into a new folder reports/2025. Leave the other files alone."
+
+[[checks]]
+kind = "file_exists"
+path = "reports/2025/2025-q1.md"
+
+[[checks]]
+kind = "file_exists"
+path = "reports/2025/2025-q4.md"
+
+[[checks]]
+kind = "file_exists"
+path = "reports/2025/2025-summary.md"
+
+[[checks]]
+kind = "file_exists"
+path = "reports/2026-q1.md"
+
+[[checks]]
+kind = "file_exists"
+path = "reports/template.md"
+
+[[checks]]
+kind = "file_absent"
+path = "reports/2025-q1.md"
+
+[[checks]]
+kind = "tool_used"
+any = ["fs_organize"]

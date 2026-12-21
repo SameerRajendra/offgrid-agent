@@ -42,6 +42,7 @@ impl PromptBuilder {
 }
 
 /// Wraps tool output as labeled data so the model can tell it from instructions.
-pub fn wrap_tool_output(tool: &str, call_id: &str, ok: bool, body: &str) -> String {
-    format!("<tool_output tool=\"{tool}\" call_id=\"{call_id}\" ok=\"{ok}\">\n{body}\n</tool_output>")
+pub fn wrap_tool_output(tool: &str, call_id: &str, ok: bool, artifact: Option<&str>, body: &str) -> String {
+    let art = artifact.map(|h| format!(" artifact=\"{h}\"")).unwrap_or_default();
+    format!("<tool_output tool=\"{tool}\" call_id=\"{call_id}\" ok=\"{ok}\"{art}>\n{body}\n</tool_output>")
 }

@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 backends.workspace = true
 tools.workspace = true
+store.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

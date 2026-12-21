@@ -1,0 +1,13 @@
+id = "org-04"
+category = "organize"
+fixture = "project"
+prompt = "Make a backup copy of config.json named config.backup.json in the same folder."
+
+[[checks]]
+kind = "files_equal"
+a = "config.json"
+b = "config.backup.json"
+
+[[checks]]
+kind = "tool_used"
+any = ["fs_organize", "fs_write"]

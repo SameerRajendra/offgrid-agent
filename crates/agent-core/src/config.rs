@@ -15,6 +15,13 @@ pub struct BackendConfig {
     pub model: String,
     #[serde(default = "yes")]
     pub send_chat_template_kwargs: bool,
+    /// The server's context window (LM Studio: the `-c` the model was loaded with).
+    #[serde(default = "default_ctx")]
+    pub context_tokens: u64,
+}
+
+fn default_ctx() -> u64 {
+    32_768
 }
 
 fn yes() -> bool {
@@ -32,6 +39,20 @@ pub struct AgentSettings {
     pub auto_approve_writes: bool,
     /// Name of the default sampling profile.
     pub profile: String,
+    /// Compact the context when the prompt passes this share of the budget.
+    #[serde(default = "default_compact")]
+    pub compact_ratio: f64,
+    /// MCP servers (`mcp.toml`, with `mcp-tiers.toml` next to it). A missing file means none.
+    #[serde(default = "default_mcp")]
+    pub mcp_config: PathBuf,
+}
+
+fn default_mcp() -> PathBuf {
+    PathBuf::from("mcp.toml")
+}
+
+fn default_compact() -> f64 {
+    0.75
 }
 
 fn default_step_cap() -> u32 {
@@ -75,6 +96,9 @@ impl AgentConfig {
         if cfg.agent.system_prompt.is_relative() {
             cfg.agent.system_prompt = base.join(&cfg.agent.system_prompt);
         }
+        if cfg.agent.mcp_config.is_relative() {
+            cfg.agent.mcp_config = base.join(&cfg.agent.mcp_config);
+        }
         for (name, p) in cfg.profiles.iter_mut() {
             p.name = name.clone();
         }
@@ -83,6 +107,12 @@ impl AgentConfig {
         }
         cfg.source = path.to_path_buf();
         Ok(cfg)
+    }
+
+    /// Starts the configured MCP servers. Failures are in the hub's status, not errors.
+    pub async fn connect_mcp(&self) -> Result<tools::mcp::McpHub> {
+        let cfg = tools::mcp::McpConfig::load(&self.agent.mcp_config)?;
+        Ok(tools::mcp::McpHub::connect(&cfg).await)
     }
 
     /// `AGENT_CONFIG`, else `configs/agent.toml` in the current folder or any
@@ -119,5 +149,10 @@ impl AgentConfig {
 
     pub fn traces_dir(&self) -> PathBuf {
         self.data.dir.join("traces")
+    }
+
+    /// Opens `<data>/agent.db` and the artifact store.
+    pub fn open_store(&self) -> Result<store::Store> {
+        store::Store::open(&self.data.dir)
     }
 }

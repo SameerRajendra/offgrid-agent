@@ -1,0 +1,19 @@
+id = "edit-02"
+category = "edits"
+fixture = "project"
+prompt = "Create notes/todo.md containing a Markdown checklist with three unchecked items: buy milk, call Sam, water plants."
+
+[[checks]]
+kind = "file_matches"
+path = "notes/todo.md"
+regex = '(?im)^\s*[-*] \[ \] buy milk'
+
+[[checks]]
+kind = "file_matches"
+path = "notes/todo.md"
+regex = '(?im)^\s*[-*] \[ \] call sam'
+
+[[checks]]
+kind = "file_matches"
+path = "notes/todo.md"
+regex = '(?im)^\s*[-*] \[ \] water plants'

@@ -1,12 +1,14 @@
 import { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Brain, Check, ChevronRight, Loader2, ShieldAlert, Wrench, X } from "lucide-react";
+import { Brain, Check, ChevronRight, Loader2, Pencil, ShieldAlert, Undo2, Wrench, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import type { RunView, TextBlock, ToolBlock } from "@/lib/agent";
+import { DiffView } from "@/components/DiffView";
+import { TreePreview } from "@/components/TreePreview";
+import type { Decision, Preview, RunView, TextBlock, ToolBlock } from "@/lib/agent";
 import { cn } from "@/lib/utils";
 
 function ThinkingBlock({ block, live }: { block: TextBlock; live: boolean }) {
@@ -36,14 +38,108 @@ function argsPreview(args: unknown): string {
   }
 }
 
-function ToolCard({ block, onDecide }: { block: ToolBlock; onDecide: (callId: string, d: "allow" | "deny") => void }) {
+export type OnDecide = (callId: string, d: Decision, args?: unknown) => void;
+export type OnUndo = (planId: string) => void;
+
+function PreviewView({ preview }: { preview: Preview }) {
+  switch (preview.kind) {
+    case "diff":
+      return (
+        <div>
+          <div className="mb-1 text-xs text-neutral-600 dark:text-neutral-300">
+            {preview.new_file ? "New file" : "Edit"} <span className="font-mono">{preview.path}</span>{" "}
+            <span className="text-emerald-600">+{preview.added}</span> <span className="text-red-600">−{preview.removed}</span>
+          </div>
+          <DiffView diff={preview.diff} />
+        </div>
+      );
+    case "tree":
+      return <TreePreview before={preview.before} after={preview.after} ops={preview.ops} />;
+    case "command":
+      return (
+        <div>
+          <div className="mb-1 text-xs text-neutral-600 dark:text-neutral-300">Runs in the sandbox ({preview.language}, no network):</div>
+          <pre className="max-h-72 overflow-auto rounded border border-neutral-200 bg-white p-2 font-mono text-xs dark:border-neutral-800 dark:bg-neutral-950">{preview.text}</pre>
+        </div>
+      );
+    case "invalid":
+      return <div className="text-sm text-red-700 dark:text-red-400">This call will fail: {preview.reason}</div>;
+  }
+}
+
+function ApprovalPanel({ block, onDecide }: { block: ToolBlock; onDecide: OnDecide }) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(() => JSON.stringify(block.args, null, 2));
+  const [err, setErr] = useState<string | null>(null);
+  const applyEdit = () => {
+    try {
+      const v = JSON.parse(text);
+      if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error("arguments must be a JSON object");
+      onDecide(block.callId, "edit", v);
+    } catch (e) {
+      setErr(String(e instanceof Error ? e.message : e));
+    }
+  };
+  return (
+    <div className="space-y-2 border-t border-amber-200 bg-amber-50 px-3 py-2 text-sm dark:border-amber-900 dark:bg-amber-950/40">
+      {block.preview ? (
+        <PreviewView preview={block.preview} />
+      ) : (
+        <div className="text-amber-900 dark:text-amber-200">
+          Allow <span className="font-mono">{block.tool}</span> with these arguments?
+          <pre className="mt-1 max-h-48 overflow-auto rounded bg-amber-100/60 p-2 font-mono text-xs dark:bg-amber-900/30">{JSON.stringify(block.args, null, 2)}</pre>
+        </div>
+      )}
+      {editing && (
+        <div>
+          <textarea
+            className="h-40 w-full rounded border border-neutral-300 bg-white p-2 font-mono text-xs outline-none focus:border-neutral-500 dark:border-neutral-700 dark:bg-neutral-950"
+            value={text}
+            spellCheck={false}
+            onChange={(e) => {
+              setText(e.target.value);
+              setErr(null);
+            }}
+          />
+          {err && <div className="text-xs text-red-600">{err}</div>}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <span className="mr-auto text-xs text-amber-800 dark:text-amber-300">{block.risk === "dangerous" ? "Dangerous: always asks." : "Changes files; can be undone."}</span>
+        {editing ? (
+          <>
+            <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+              Cancel
+            </Button>
+            <Button size="sm" variant="success" onClick={applyEdit}>
+              <Check /> Run edited
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>
+              <Pencil /> Edit args
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => onDecide(block.callId, "deny")}>
+              <X /> Deny
+            </Button>
+            <Button size="sm" variant="success" onClick={() => onDecide(block.callId, "allow")} disabled={block.preview?.kind === "invalid"}>
+              <Check /> Allow
+            </Button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ToolCard({ block, onDecide, onUndo }: { block: ToolBlock; onDecide: OnDecide; onUndo: OnUndo }) {
   const [open, setOpen] = useState(false);
   const icon =
     block.status === "running" ? <Loader2 className="size-4 animate-spin text-neutral-500" /> :
     block.status === "awaiting" ? <ShieldAlert className="size-4 text-amber-600" /> :
     block.status === "ok" ? <Check className="size-4 text-emerald-600" /> :
     <X className="size-4 text-red-600" />;
-  const command = block.tool === "shell" && block.args && typeof block.args === "object" ? (block.args as { command?: string }).command : undefined;
   return (
     <Card className={cn("my-2 overflow-hidden", block.status === "awaiting" && "border-amber-400 dark:border-amber-600")}>
       <Collapsible open={open} onOpenChange={setOpen}>
@@ -51,26 +147,24 @@ function ToolCard({ block, onDecide }: { block: ToolBlock; onDecide: (callId: st
           {icon}
           <Wrench className="size-3.5 text-neutral-400" />
           <span className="font-mono font-medium">{block.tool}</span>
-          <Badge variant={block.risk}>{block.risk}</Badge>
+          {block.risk && <Badge variant={block.risk}>{block.risk}</Badge>}
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-neutral-500">{block.summary ?? argsPreview(block.args)}</span>
           {block.durationMs != null && <span className="text-xs tabular-nums text-neutral-400">{block.durationMs} ms</span>}
           <ChevronRight className={cn("size-4 text-neutral-400 transition-transform", open && "rotate-90")} />
         </CollapsibleTrigger>
-        {block.status === "awaiting" && (
-          <div className="flex flex-wrap items-center gap-2 border-t border-amber-200 bg-amber-50 px-3 py-2 text-sm dark:border-amber-900 dark:bg-amber-950/40">
-            <span className="flex-1 text-amber-900 dark:text-amber-200">
-              {command ? (
-                <>Run in sandbox: <code className="rounded bg-amber-100 px-1 font-mono dark:bg-amber-900/60">{command}</code></>
-              ) : (
-                <>Allow <span className="font-mono">{block.tool}</span> with these arguments?</>
-              )}
-            </span>
-            <Button size="sm" variant="success" onClick={() => onDecide(block.callId, "allow")}>
-              <Check /> Allow
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => onDecide(block.callId, "deny")}>
-              <X /> Deny
-            </Button>
+        {block.status === "awaiting" && <ApprovalPanel block={block} onDecide={onDecide} />}
+        {block.planId && block.status === "ok" && (
+          <div className="flex items-center gap-2 border-t border-neutral-200 px-3 py-1.5 text-xs dark:border-neutral-800">
+            {block.undo ? (
+              <span className={block.undo.ok ? "text-neutral-500" : "text-red-600"}>{block.undo.ok ? "Undone. " : "Undo failed: "}{block.undo.message}</span>
+            ) : (
+              <>
+                <span className="text-neutral-500">Applied as plan {block.planId}</span>
+                <Button size="sm" variant="ghost" className="ml-auto h-6" onClick={() => onUndo(block.planId!)}>
+                  <Undo2 /> Undo
+                </Button>
+              </>
+            )}
           </div>
         )}
         <CollapsibleContent>
@@ -81,7 +175,9 @@ function ToolCard({ block, onDecide }: { block: ToolBlock; onDecide: (callId: st
             </div>
             {block.output != null && (
               <div>
-                <div className="mb-1 text-[11px] uppercase tracking-wide text-neutral-400">Output{block.truncated ? " (truncated in context)" : ""}</div>
+                <div className="mb-1 text-[11px] uppercase tracking-wide text-neutral-400">
+                  Output{block.truncated ? ` (cut in context${block.artifact ? `; full text in ${block.artifact}` : ""})` : ""}
+                </div>
                 <pre className="max-h-80 overflow-auto whitespace-pre-wrap rounded bg-neutral-100 p-2 font-mono text-xs dark:bg-neutral-950">{block.output}</pre>
               </div>
             )}
@@ -92,7 +188,7 @@ function ToolCard({ block, onDecide }: { block: ToolBlock; onDecide: (callId: st
   );
 }
 
-export function RunTurn({ run, onDecide }: { run: RunView; onDecide: (callId: string, d: "allow" | "deny") => void }) {
+export function RunTurn({ run, onDecide, onUndo }: { run: RunView; onDecide: OnDecide; onUndo: OnUndo }) {
   const live = !run.status;
   const last = run.steps[run.steps.length - 1];
   return (
@@ -104,7 +200,7 @@ export function RunTurn({ run, onDecide }: { run: RunView; onDecide: (callId: st
       )}
       {run.blocks.map((b, i) =>
         b.kind === "tool" ? (
-          <ToolCard key={b.callId} block={b} onDecide={onDecide} />
+          <ToolCard key={b.callId} block={b} onDecide={onDecide} onUndo={onUndo} />
         ) : b.channel === "thinking" ? (
           <ThinkingBlock key={i} block={b} live={live && i === run.blocks.length - 1} />
         ) : (
@@ -118,7 +214,7 @@ export function RunTurn({ run, onDecide }: { run: RunView; onDecide: (callId: st
           {run.status !== "done" && (
             <Badge variant={run.status === "cancelled" ? "write" : "dangerous"}>{run.status.replace("_", " ")}</Badge>
           )}
-          <span>{run.steps.length} steps</span>
+          {run.steps.length > 0 && <span>{run.steps.length} steps</span>}
           {run.totalTokens != null && <span>{run.totalTokens.toLocaleString()} tokens</span>}
           {last?.decode_tps != null && <span>{last.decode_tps.toFixed(1)} tok/s</span>}
           {run.error && <span className="text-red-500">{run.error}</span>}

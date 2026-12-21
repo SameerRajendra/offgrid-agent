@@ -1,0 +1,13 @@
+id = "edit-04"
+category = "edits"
+fixture = "project"
+prompt = "Add a row to data/sales.csv for month 2027-01, region West, amount 640."
+
+[[checks]]
+kind = "file_contains"
+path = "data/sales.csv"
+text = "2027-01,West,640"
+
+[[checks]]
+kind = "command"
+run = "python3 -c \"import csv; r=list(csv.DictReader(open('data/sales.csv'))); assert len(r)==13 and r[0]['month']=='2026-01', len(r)\""

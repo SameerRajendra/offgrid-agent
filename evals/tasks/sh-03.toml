@@ -1,0 +1,12 @@
+id = "sh-03"
+category = "shell"
+fixture = "logs"
+prompt = "Which .log file under logs/ has the most lines containing ERROR? Give its path and the count."
+
+[[checks]]
+kind = "answer_contains"
+any = ["2026-12-02.log"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["9"]

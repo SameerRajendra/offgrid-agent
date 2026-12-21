@@ -1,0 +1,18 @@
+id = "edit-03"
+category = "edits"
+fixture = "project"
+prompt = "Change the port in config.json from 8080 to 9090. Keep everything else the same."
+
+[[checks]]
+kind = "file_matches"
+path = "config.json"
+regex = '"port":\s*9090'
+
+[[checks]]
+kind = "file_contains"
+path = "config.json"
+text = "\"retention_days\": 30"
+
+[[checks]]
+kind = "command"
+run = "python3 -c \"import json; c=json.load(open('config.json')); assert c['port']==9090 and c['log_level']=='info'\""

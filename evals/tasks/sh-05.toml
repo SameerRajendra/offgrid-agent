@@ -1,0 +1,11 @@
+id = "sh-05"
+category = "shell"
+prompt = "Which version of Python 3 is installed in the sandbox?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["3.12"]
+
+[[checks]]
+kind = "tool_used"
+any = ["shell", "python"]

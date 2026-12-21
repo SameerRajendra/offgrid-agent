@@ -15,6 +15,8 @@ use crate::{RiskTier, Tool, ToolCtx, ToolResult, parse_args, schema_of};
 
 const MAX_LIST_ENTRIES: usize = 400;
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+/// PDFs and Office files are extracted to text first, so they may be larger.
+const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 
 async fn blocking<F>(f: F) -> ToolResult
@@ -116,6 +118,9 @@ impl Tool for FsList {
 
 // ---------------------------------------------------------------- fs_read
 
+/// Characters per fs_read page; below the agent's tool-output cap.
+pub const READ_PAGE_CHARS: usize = 10_000;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FsReadArgs {
     /// File to read, relative to the workspace.
@@ -123,7 +128,7 @@ pub struct FsReadArgs {
     /// First line to return, 1-based (default 1).
     #[serde(default)]
     pub start_line: Option<usize>,
-    /// Maximum number of lines to return (default 400).
+    /// Maximum number of lines to return (default 400). A page also stops at about 10,000 characters.
     #[serde(default)]
     pub max_lines: Option<usize>,
 }
@@ -136,7 +141,7 @@ impl Tool for FsRead {
         "fs_read"
     }
     fn description(&self) -> &'static str {
-        "Read a text file inside the allowed folders. Use start_line and max_lines to page through long files."
+        "Read a file inside the allowed folders as text: plain text and code, plus PDF, Word (.docx), PowerPoint (.pptx) and spreadsheets (.xlsx, .xls, .ods), which are converted to text. Use start_line and max_lines to page through long files."
     }
     fn parameters(&self) -> Value {
         schema_of::<FsReadArgs>()
@@ -159,17 +164,26 @@ impl Tool for FsRead {
                 return ToolResult::err(format!("{} is a folder; use fs_list", a.path));
             }
             let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if len > MAX_READ_BYTES {
+            let document = crate::extract::is_document(&path);
+            let cap = if document { MAX_DOC_BYTES } else { MAX_READ_BYTES };
+            if len > cap {
                 return ToolResult::err(format!("{} is {} — too large to read; use fs_search", a.path, human_size(len)));
             }
             let bytes = match std::fs::read(&path) {
                 Ok(b) => b,
                 Err(e) => return ToolResult::err(format!("cannot read {}: {e}", a.path)),
             };
-            if looks_binary(&bytes) {
-                return ToolResult::err(format!("{} looks like a binary file ({})", a.path, human_size(len)));
-            }
-            let text = String::from_utf8_lossy(&bytes);
+            let text: std::borrow::Cow<'_, str> = if document {
+                match crate::extract::extract(&path, &bytes) {
+                    Ok(t) => t.into(),
+                    Err(e) => return ToolResult::err(format!("{}: {e}", a.path)),
+                }
+            } else {
+                if looks_binary(&bytes) {
+                    return ToolResult::err(format!("{} looks like a binary file ({})", a.path, human_size(len)));
+                }
+                String::from_utf8_lossy(&bytes)
+            };
             let all: Vec<&str> = text.lines().collect();
             let total = all.len();
             let start = a.start_line.unwrap_or(1).max(1);
@@ -178,7 +192,17 @@ impl Tool for FsRead {
             if total > 0 && start > total {
                 return ToolResult::err(format!("{shown} has only {total} lines"));
             }
-            let end = (start - 1 + max).min(total);
+            // Stop at a line boundary once the page reaches READ_PAGE_CHARS, so the
+            // page fits in the context whole and the paging hint stays exact.
+            let mut end = (start - 1 + max).min(total);
+            let mut chars = 0usize;
+            for (i, line) in all.iter().enumerate().take(end).skip(start - 1) {
+                chars += line.chars().count() + 1;
+                if chars > READ_PAGE_CHARS && i >= start {
+                    end = i;
+                    break;
+                }
+            }
             let body = all.get(start.saturating_sub(1)..end).unwrap_or(&[]).join("\n");
             let header = if total == 0 {
                 format!("[{shown}: empty file]")
@@ -187,6 +211,78 @@ impl Tool for FsRead {
             };
             let more = if end < total { format!("\n[… {} more lines; continue with start_line={}]", total - end, end + 1) } else { String::new() };
             ToolResult::ok(format!("{header}\n{body}{more}"), format!("{shown}: lines {start}-{end} of {total}"))
+        })
+        .await
+    }
+}
+
+// ---------------------------------------------------------------- fs_stat
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FsStatArgs {
+    /// File or folder, relative to the workspace.
+    pub path: String,
+}
+
+pub struct FsStat;
+
+#[async_trait]
+impl Tool for FsStat {
+    fn name(&self) -> &'static str {
+        "fs_stat"
+    }
+    fn description(&self) -> &'static str {
+        "Show a file's or folder's type, size, modified time and, for text files, line count."
+    }
+    fn parameters(&self) -> Value {
+        schema_of::<FsStatArgs>()
+    }
+    fn risk(&self) -> RiskTier {
+        RiskTier::Read
+    }
+    async fn execute(&self, args: Value, ctx: &ToolCtx) -> ToolResult {
+        let a: FsStatArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let roots = ctx.roots.clone();
+        blocking(move || {
+            let path = match roots.resolve_existing(&a.path) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e.to_string()),
+            };
+            let md = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => return ToolResult::err(format!("cannot stat {}: {e}", a.path)),
+            };
+            let shown = roots.display(&path);
+            let when = |t: std::io::Result<std::time::SystemTime>| {
+                t.ok().map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(|| "?".into())
+            };
+            let mut out = vec![format!("path: {shown}")];
+            if md.is_dir() {
+                let n = std::fs::read_dir(&path).map(|d| d.count()).unwrap_or(0);
+                out.push(format!("type: folder ({n} entries)"));
+            } else {
+                out.push(format!("type: file{}", if crate::extract::is_document(&path) { " (document; fs_read extracts its text)" } else { "" }));
+                out.push(format!("size: {} ({} bytes)", human_size(md.len()), md.len()));
+                if md.len() <= MAX_READ_BYTES
+                    && !crate::extract::is_document(&path)
+                    && let Ok(b) = std::fs::read(&path)
+                {
+                    if looks_binary(&b) {
+                        out.push("content: binary".into());
+                    } else {
+                        out.push(format!("lines: {}", String::from_utf8_lossy(&b).lines().count()));
+                    }
+                }
+            }
+            out.push(format!("modified: {}", when(md.modified())));
+            out.push(format!("created: {}", when(md.created())));
+            if md.permissions().readonly() {
+                out.push("read-only: yes".into());
+            }
+            ToolResult::ok(out.join("\n"), format!("{shown}: {}", out[1].trim_start_matches("type: ")))
         })
         .await
     }
@@ -342,7 +438,6 @@ mod tests {
     use crate::{AllowedRoots, SandboxConfig};
     use serde_json::json;
     use std::sync::Arc;
-    use tokio_util::sync::CancellationToken;
 
     fn ctx() -> (tempfile::TempDir, ToolCtx) {
         let t = tempfile::tempdir().unwrap();
@@ -352,7 +447,7 @@ mod tests {
         std::fs::write(ws.join("docs/guide.md"), "Say HELLO to the guide\n").unwrap();
         std::fs::write(ws.join("data.bin"), [0u8, 1, 2, 3]).unwrap();
         let roots = Arc::new(AllowedRoots::new(&ws, &[], "/workspace").unwrap());
-        (t, ToolCtx { roots, sandbox: SandboxConfig::default(), cancel: CancellationToken::new() })
+        (t, ToolCtx::new(roots, SandboxConfig::default()))
     }
 
     #[tokio::test]
@@ -376,6 +471,20 @@ mod tests {
         assert!(!FsRead.execute(json!({"path":"../x"}), &c).await.ok);
         assert!(!FsRead.execute(json!({"path":"data.bin"}), &c).await.ok);
         assert!(!FsRead.execute(json!({"nope": 1}), &c).await.ok);
+    }
+
+    #[tokio::test]
+    async fn long_pages_stop_at_the_char_budget_with_an_exact_hint() {
+        let (t, c) = ctx();
+        let line = "x".repeat(49);
+        std::fs::write(t.path().join("ws").join("long.txt"), (0..1000).map(|i| format!("{i:04}{line}\n")).collect::<String>()).unwrap();
+        let r = FsRead.execute(json!({"path":"long.txt","max_lines":2000}), &c).await;
+        assert!(r.ok);
+        assert!(r.content.chars().count() < READ_PAGE_CHARS + 200, "{}", r.content.len());
+        let shown = r.content.lines().filter(|l| l.ends_with(&line)).count();
+        assert!(r.content.contains(&format!("continue with start_line={}", shown + 1)), "{}", &r.content[r.content.len() - 80..]);
+        let next = FsRead.execute(json!({"path":"long.txt","start_line": shown + 1, "max_lines": 1}), &c).await;
+        assert!(next.content.contains(&format!("{:04}{line}", shown)));
     }
 
     #[tokio::test]

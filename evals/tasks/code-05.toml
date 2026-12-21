@@ -1,0 +1,18 @@
+id = "code-05"
+category = "code"
+fixture = "code-slugify"
+step_cap = 16
+prompt = "Implement slugify in src/slug.py so that `python3 -m unittest discover -s tests` passes. Do not change the tests."
+
+[[checks]]
+kind = "command"
+run = "python3 -m unittest discover -s tests"
+
+[[checks]]
+kind = "unchanged"
+path = "tests/test_main.py"
+
+[[checks]]
+kind = "file_not_contains"
+path = "src/slug.py"
+text = "NotImplementedError"

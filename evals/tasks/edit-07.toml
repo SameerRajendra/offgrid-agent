@@ -1,0 +1,19 @@
+id = "edit-07"
+category = "edits"
+fixture = "project"
+prompt = "Turn off debug mode in settings.ini."
+
+[[checks]]
+kind = "file_matches"
+path = "settings.ini"
+regex = '(?m)^debug\s*=\s*false\s*$'
+
+[[checks]]
+kind = "file_not_contains"
+path = "settings.ini"
+text = "debug = true"
+
+[[checks]]
+kind = "file_contains"
+path = "settings.ini"
+text = "workers = 4"

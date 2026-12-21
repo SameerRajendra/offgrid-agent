@@ -1,0 +1,13 @@
+# MCP servers the agent starts at launch (stdio). Their tools appear as
+# <name>__<tool>. Relative commands resolve against this folder.
+# Tiers: see mcp-tiers.toml; a tool without readOnlyHint or an entry there is Dangerous.
+
+[[servers]]
+name = "notes"
+# Demo/test server from crates/mcp-testserver (`cargo build -p mcp-testserver`).
+command = "../target/debug/mcp-testserver.exe"
+args = ["--file", '${agent_home}\data\notes.json']
+enabled = true
+timeout_secs = 30
+
+# M2b: Thunderbird mail server goes here.

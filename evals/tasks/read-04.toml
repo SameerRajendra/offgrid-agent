@@ -1,0 +1,8 @@
+id = "read-04"
+category = "read"
+fixture = "documents"
+prompt = "What was the total revenue for Q3 according to reports/q3.docx?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["4.2"]

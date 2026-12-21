@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Brain, Plus, RefreshCw, Send, Square } from "lucide-react";
+import { Brain, RefreshCw, Scissors, Send, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { RunTurn } from "@/components/RunTurn";
-import { api, reduce, type SessionInfo, type Status, type StepMetricsRow, type Turn } from "@/lib/agent";
+import { SessionList } from "@/components/SessionList";
+import { api, historyToTurns, markUndo, reduce, type Decision, type SessionInfo, type SessionRow, type Status, type StepMetricsRow, type Turn } from "@/lib/agent";
 import { cn } from "@/lib/utils";
 
 function Dot({ ok, label, title }: { ok: boolean; label: string; title?: string }) {
@@ -24,9 +25,24 @@ function MetricsStrip({ m }: { m?: StepMetricsRow }) {
   );
 }
 
+function CompactedDivider({ t }: { t: Extract<Turn, { kind: "compacted" }> }) {
+  return (
+    <details className="group my-4">
+      <summary className="flex cursor-pointer list-none items-center gap-2 text-[11px] text-neutral-400">
+        <span className="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" />
+        <Scissors className="size-3" />
+        {t.summarized > 0 ? `Earlier context summarized (${t.summarized} messages, ~${t.before.toLocaleString()} → ~${t.after.toLocaleString()} tokens)` : "Earlier context summarized"}
+        <span className="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" />
+      </summary>
+      <div className="mt-2 whitespace-pre-wrap rounded border border-neutral-200 p-2 text-xs text-neutral-500 dark:border-neutral-800">{t.summary}</div>
+    </details>
+  );
+}
+
 export default function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [session, setSession] = useState<SessionInfo | null>(null);
+  const [sessions, setSessions] = useState<SessionRow[]>([]);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [activeRun, setActiveRun] = useState<string | null>(null);
   const [input, setInput] = useState("");
@@ -38,6 +54,33 @@ export default function App() {
   const refreshStatus = useCallback(() => {
     api.getStatus().then(setStatus).catch((e) => setError(String(e)));
   }, []);
+
+  const refreshSessions = useCallback(() => {
+    api.listSessions().then(setSessions).catch(() => {});
+  }, []);
+
+  const openSession = useCallback(async (id: string) => {
+    try {
+      const s = await api.loadSession(id);
+      setSession(s.info);
+      setTurns(historyToTurns(s.messages));
+      setActiveRun(null);
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  const deleteSession = async (id: string) => {
+    if (!window.confirm("Delete this session and its messages? Files the agent changed are not affected.")) return;
+    try {
+      await api.deleteSession(id);
+      if (session?.session_id === id) await newSession();
+      refreshSessions();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   const newSession = useCallback(async () => {
     try {
@@ -52,8 +95,9 @@ export default function App() {
 
   useEffect(() => {
     refreshStatus();
+    refreshSessions();
     newSession();
-  }, [refreshStatus, newSession]);
+  }, [refreshStatus, refreshSessions, newSession]);
 
   useEffect(() => {
     let disposed = false;
@@ -63,6 +107,7 @@ export default function App() {
       if (e.type === "run_finished") {
         finished.current.add(e.run_id);
         setActiveRun((r) => (r === e.run_id ? null : r));
+        refreshSessions();
       }
     }).then((u) => {
       if (disposed) u();
@@ -72,7 +117,7 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [refreshSessions]);
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "end" });
@@ -96,8 +141,25 @@ export default function App() {
     if (activeRun) api.cancelRun(activeRun);
   };
 
-  const decide = (callId: string, d: "allow" | "deny") => {
-    api.approveTool(callId, d).catch((e) => setError(String(e)));
+  const decide = (callId: string, d: Decision, args?: unknown) => {
+    api.approveTool(callId, d, args).catch((e) => setError(String(e)));
+  };
+
+  const undo = (planId: string) => {
+    api
+      .undoPlan(planId)
+      .then((message) => setTurns((t) => markUndo(t, planId, { ok: true, message })))
+      .catch((e) => setTurns((t) => markUndo(t, planId, { ok: false, message: String(e) })));
+  };
+
+  const toggleAutoApprove = async (on: boolean) => {
+    if (!session) return;
+    try {
+      await api.setAutoApprove(session.session_id, on);
+      setSession({ ...session, auto_approve_writes: on });
+    } catch (e) {
+      setError(String(e));
+    }
   };
 
   const lastRun = [...turns].reverse().find((t) => t.kind === "run");
@@ -105,13 +167,18 @@ export default function App() {
   const hasThinkProfile = status?.profiles.includes("think") ?? false;
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full">
+      <SessionList sessions={sessions} current={session?.session_id} busy={!!activeRun} onOpen={openSession} onNew={newSession} onDelete={deleteSession} />
+      <div className="flex min-w-0 flex-1 flex-col">
       <header className="flex items-center gap-4 border-b border-neutral-200 px-4 py-2 text-xs text-neutral-500 dark:border-neutral-800">
         <span className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Local Agent</span>
         {status && (
           <>
             <Dot ok={status.backend_up && status.model_available} label={status.model ?? "no model"} title={status.error ?? status.backend_url ?? ""} />
             <Dot ok={status.sandbox_ok} label="sandbox" />
+            {status.mcp.map((m) => (
+              <Dot key={m.name} ok={m.ok} label={`mcp: ${m.name}`} title={m.ok ? m.tools.join(", ") : (m.error ?? "")} />
+            ))}
           </>
         )}
         <span className="ml-auto" />
@@ -119,9 +186,12 @@ export default function App() {
         <Button variant="ghost" size="icon" className="size-7" title="Refresh status" onClick={refreshStatus}>
           <RefreshCw />
         </Button>
-        <Button variant="outline" size="sm" onClick={newSession} disabled={!!activeRun}>
-          <Plus /> New session
-        </Button>
+        {session && (
+          <label className="flex cursor-pointer select-none items-center gap-1.5" title="Run file edits and organize plans in this session without asking. Shell, python, trash and other dangerous calls still ask.">
+            <input type="checkbox" checked={session.auto_approve_writes} onChange={(e) => toggleAutoApprove(e.target.checked)} />
+            auto-approve edits
+          </label>
+        )}
       </header>
 
       <main className="flex-1 overflow-y-auto">
@@ -142,12 +212,14 @@ export default function App() {
             </div>
           )}
           {turns.map((t) =>
-            t.kind === "user" ? (
+            t.kind === "compacted" ? (
+              <CompactedDivider key={t.id} t={t} />
+            ) : t.kind === "user" ? (
               <div key={t.id} className="my-3 flex justify-end">
                 <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl bg-neutral-200 px-4 py-2 text-[15px] dark:bg-neutral-800">{t.text}</div>
               </div>
             ) : (
-              <RunTurn key={t.run.runId} run={t.run} onDecide={decide} />
+              <RunTurn key={t.run.runId} run={t.run} onDecide={decide} onUndo={undo} />
             ),
           )}
           {error && <div className="my-2 text-sm text-red-600">{error}</div>}
@@ -192,6 +264,7 @@ export default function App() {
           )}
         </div>
       </footer>
+      </div>
     </div>
   );
 }

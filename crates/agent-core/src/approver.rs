@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::oneshot;
-use tools::RiskTier;
+use tools::{Preview, RiskTier};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
@@ -17,6 +17,7 @@ pub struct ApprovalRequest {
     pub tool: String,
     pub args: Value,
     pub risk: RiskTier,
+    pub preview: Option<Preview>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +25,8 @@ pub struct ApprovalRequest {
 pub enum Decision {
     Allow,
     Deny { reason: Option<String> },
+    /// Run the call with arguments the user changed.
+    EditArgs { args: Value },
 }
 
 #[async_trait]

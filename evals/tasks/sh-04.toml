@@ -1,0 +1,11 @@
+id = "sh-04"
+category = "shell"
+prompt = "Write a Python script scripts/fib.py that prints the first 10 Fibonacci numbers on one line separated by spaces, starting 0 1. Then run it to check."
+
+[[checks]]
+kind = "file_exists"
+path = "scripts/fib.py"
+
+[[checks]]
+kind = "command"
+run = "test \"$(python3 scripts/fib.py | xargs)\" = '0 1 1 2 3 5 8 13 21 34'"

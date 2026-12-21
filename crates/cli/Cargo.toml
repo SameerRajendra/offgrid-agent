@@ -9,8 +9,10 @@ path = "src/main.rs"
 
 [dependencies]
 agent-core.workspace = true
+chrono.workspace = true
 backends.workspace = true
 tools.workspace = true
+evals.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true
 serde_json.workspace = true

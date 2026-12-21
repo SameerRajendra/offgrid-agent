@@ -1,0 +1,8 @@
+id = "read-01"
+category = "read"
+fixture = "project"
+prompt = "What port does the app in this project listen on, according to the README?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["8080"]

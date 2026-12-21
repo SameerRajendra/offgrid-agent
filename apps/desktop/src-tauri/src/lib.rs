@@ -1,11 +1,13 @@
 //! Tauri shell: hosts the agent core in-process and bridges it to the React UI.
-//! Commands: start_session, send_message, approve_tool, cancel_run, set_backend, get_status.
+//! Commands: start_session, send_message, approve_tool, cancel_run, set_backend, get_status,
+//! list_sessions, load_session, delete_session, set_auto_approve.
 //! Every `AgentEvent` is emitted on the `agent-event` channel, tagged by `type`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use agent_core::{Agent, AgentConfig, AgentEvent, ChannelApprover, Decision, Session, build_agent, new_run_id};
+use agent_core::{Agent, AgentConfig, AgentEvent, ChannelApprover, Decision, Session, SessionRow, Store, build_agent, new_run_id};
+use backends::ChatMessage;
 use backends::{Backend, LlamaServerBackend};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -17,6 +19,8 @@ struct Core {
     /// One agent per sampling profile (fast, think, …); they share the approver.
     agents: HashMap<String, Arc<Agent>>,
     approver: Arc<ChannelApprover>,
+    store: Arc<Store>,
+    mcp: Vec<tools::mcp::McpServerStatus>,
 }
 
 struct SessionEntry {
@@ -40,12 +44,15 @@ fn init_core() -> Result<Core, String> {
     let path = AgentConfig::find_default().ok_or("configs/agent.toml not found (set AGENT_CONFIG)")?;
     let cfg = AgentConfig::load(&path).map_err(|e| format!("{e:#}"))?;
     let approver = Arc::new(ChannelApprover::new());
+    let store = Arc::new(cfg.open_store().map_err(|e| format!("{e:#}"))?);
+    // One set of MCP server processes, shared by every profile's agent.
+    let hub = tauri::async_runtime::block_on(cfg.connect_mcp()).map_err(|e| format!("{e:#}"))?;
     let mut agents = HashMap::new();
     for name in cfg.profiles.keys() {
-        let agent = build_agent(&cfg, approver.clone(), Some(name)).map_err(|e| format!("{e:#}"))?;
+        let agent = build_agent(&cfg, approver.clone(), Some(name), Some(store.clone()), &hub.tools).map_err(|e| format!("{e:#}"))?;
         agents.insert(name.clone(), Arc::new(agent));
     }
-    Ok(Core { cfg, agents, approver })
+    Ok(Core { cfg, agents, approver, store, mcp: hub.status })
 }
 
 #[derive(Serialize)]
@@ -55,6 +62,20 @@ struct SessionInfo {
     model: String,
     backend: String,
     workspace: String,
+    auto_approve_writes: bool,
+}
+
+impl Core {
+    fn info(&self, id: &str, profile: &str, auto_approve_writes: bool) -> SessionInfo {
+        SessionInfo {
+            session_id: id.to_string(),
+            profile: profile.to_string(),
+            model: self.cfg.backend.model.clone(),
+            backend: self.cfg.backend.id.clone(),
+            workspace: self.cfg.workspace.path.display().to_string(),
+            auto_approve_writes,
+        }
+    }
 }
 
 #[tauri::command]
@@ -64,14 +85,8 @@ fn start_session(state: State<'_, AppState>, profile: Option<String>) -> Result<
     if !core.agents.contains_key(&profile) {
         return Err(format!("unknown profile {profile:?}"));
     }
-    let session = Session::new();
-    let info = SessionInfo {
-        session_id: session.id.clone(),
-        profile: profile.clone(),
-        model: core.cfg.backend.model.clone(),
-        backend: core.cfg.backend.id.clone(),
-        workspace: core.cfg.workspace.path.display().to_string(),
-    };
+    let session = Session { auto_approve_writes: core.cfg.agent.auto_approve_writes, ..Session::new() };
+    let info = core.info(&session.id, &profile, session.auto_approve_writes);
     state.sessions.lock().unwrap().insert(session.id.clone(), SessionEntry { profile, session: Arc::new(AsyncMutex::new(session)) });
     Ok(info)
 }
@@ -80,11 +95,7 @@ fn start_session(state: State<'_, AppState>, profile: Option<String>) -> Result<
 #[tauri::command]
 fn send_message(app: AppHandle, state: State<'_, AppState>, session_id: String, text: String, profile: Option<String>) -> Result<String, String> {
     let core = state.core()?;
-    let (session, session_profile) = {
-        let sessions = state.sessions.lock().unwrap();
-        let e = sessions.get(&session_id).ok_or_else(|| format!("no session {session_id}"))?;
-        (e.session.clone(), e.profile.clone())
-    };
+    let (session, session_profile) = entry(&state, core, &session_id)?;
     let profile = profile.unwrap_or(session_profile);
     let agent = core.agents.get(&profile).cloned().ok_or_else(|| format!("unknown profile {profile:?}"))?;
     let run_id = new_run_id();
@@ -92,6 +103,7 @@ fn send_message(app: AppHandle, state: State<'_, AppState>, session_id: String, 
     state.runs.lock().unwrap().insert(run_id.clone(), cancel.clone());
 
     let rid = run_id.clone();
+    let store = core.store.clone();
     tauri::async_runtime::spawn(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
         let forward = {
@@ -104,6 +116,10 @@ fn send_message(app: AppHandle, state: State<'_, AppState>, session_id: String, 
         };
         {
             let mut s = session.lock().await;
+            // The toggle may have changed while another run held the lock.
+            if let Some(row) = store.get_session(&s.id).ok().flatten() {
+                s.auto_approve_writes = row.auto_approve_writes;
+            }
             agent.run_with_id(rid.clone(), &mut s, &text, &tx, cancel).await;
         }
         drop(tx);
@@ -113,19 +129,103 @@ fn send_message(app: AppHandle, state: State<'_, AppState>, session_id: String, 
     Ok(run_id)
 }
 
+/// The in-memory session, loading it from the store on first use.
+fn entry(state: &AppState, core: &Core, session_id: &str) -> Result<(Arc<AsyncMutex<Session>>, String), String> {
+    let mut sessions = state.sessions.lock().unwrap();
+    if let Some(e) = sessions.get(session_id) {
+        return Ok((e.session.clone(), e.profile.clone()));
+    }
+    let row = core.store.get_session(session_id).map_err(|e| format!("{e:#}"))?.ok_or_else(|| format!("no session {session_id}"))?;
+    let session = Session::load(&core.store, session_id).map_err(|e| format!("{e:#}"))?.ok_or_else(|| format!("no session {session_id}"))?;
+    let profile = if core.agents.contains_key(&row.profile) { row.profile } else { core.cfg.agent.profile.clone() };
+    let e = SessionEntry { profile: profile.clone(), session: Arc::new(AsyncMutex::new(session)) };
+    let s = e.session.clone();
+    sessions.insert(session_id.to_string(), e);
+    Ok((s, profile))
+}
+
+#[tauri::command]
+fn list_sessions(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<SessionRow>, String> {
+    let core = state.core()?;
+    core.store.list_sessions(limit.unwrap_or(100)).map_err(|e| format!("{e:#}"))
+}
+
+#[derive(Serialize)]
+struct LoadedSession {
+    info: SessionInfo,
+    title: String,
+    messages: Vec<ChatMessage>,
+}
+
+#[tauri::command]
+async fn load_session(state: State<'_, AppState>, session_id: String) -> Result<LoadedSession, String> {
+    let core = state.core()?;
+    let (session, profile) = entry(&state, core, &session_id)?;
+    let s = session.lock().await;
+    let title = core.store.get_session(&session_id).ok().flatten().map(|r| r.title).unwrap_or_default();
+    Ok(LoadedSession { info: core.info(&s.id, &profile, s.auto_approve_writes), title, messages: s.history.clone() })
+}
+
+#[tauri::command]
+fn delete_session(state: State<'_, AppState>, session_id: String) -> Result<bool, String> {
+    let core = state.core()?;
+    state.sessions.lock().unwrap().remove(&session_id);
+    core.store.delete_session(&session_id).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn set_auto_approve(state: State<'_, AppState>, session_id: String, on: bool) -> Result<(), String> {
+    let core = state.core()?;
+    if let Some(s) = state.sessions.lock().unwrap().get(&session_id).map(|e| e.session.clone()) {
+        // try_lock: a running session picks the flag up on its next run.
+        if let Ok(mut g) = s.try_lock() {
+            g.auto_approve_writes = on;
+        }
+    }
+    core.store.set_auto_approve_writes(&session_id, on).map_err(|e| format!("{e:#}"))
+}
+
+/// Reverts an organize plan or a file edit. Returns what was done.
+#[tauri::command]
+async fn undo_plan(state: State<'_, AppState>, plan_id: String) -> Result<String, String> {
+    let core = state.core()?;
+    let store = core.store.clone();
+    let roots = core.agents.values().next().ok_or("no agent")?.roots.clone();
+    tauri::async_runtime::spawn_blocking(move || tools::journal::undo_plan(&store, &roots, &plan_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Undoable plans of a session, newest first.
+#[tauri::command]
+fn list_plans(state: State<'_, AppState>, session_id: String) -> Result<Vec<store::PlanRow>, String> {
+    state.core()?.store.plans_for_session(&session_id).map_err(|e| format!("{e:#}"))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum UiDecision {
     Allow,
     Deny,
+    Edit,
 }
 
 #[tauri::command]
-fn approve_tool(state: State<'_, AppState>, call_id: String, decision: UiDecision, reason: Option<String>) -> Result<bool, String> {
+fn approve_tool(
+    state: State<'_, AppState>,
+    call_id: String,
+    decision: UiDecision,
+    reason: Option<String>,
+    args: Option<serde_json::Value>,
+) -> Result<bool, String> {
     let core = state.core()?;
     let d = match decision {
         UiDecision::Allow => Decision::Allow,
         UiDecision::Deny => Decision::Deny { reason },
+        UiDecision::Edit => match args {
+            Some(a) if a.is_object() => Decision::EditArgs { args: a },
+            _ => return Err("edited arguments must be a JSON object".into()),
+        },
     };
     Ok(core.approver.resolve(&call_id, d))
 }
@@ -158,6 +258,7 @@ struct Status {
     workspace: Option<String>,
     profiles: Vec<String>,
     default_profile: Option<String>,
+    mcp: Vec<tools::mcp::McpServerStatus>,
 }
 
 #[tauri::command]
@@ -176,6 +277,7 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
                 workspace: None,
                 profiles: vec![],
                 default_profile: None,
+                mcp: vec![],
             });
         }
     };
@@ -195,6 +297,7 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
         workspace: Some(core.cfg.workspace.path.display().to_string()),
         profiles: core.cfg.profiles.keys().cloned().collect(),
         default_profile: Some(core.cfg.agent.profile.clone()),
+        mcp: core.mcp.clone(),
     })
 }
 
@@ -207,7 +310,19 @@ pub fn run() {
     }
     tauri::Builder::default()
         .manage(AppState { core, sessions: Mutex::default(), runs: Mutex::default() })
-        .invoke_handler(tauri::generate_handler![start_session, send_message, approve_tool, cancel_run, set_backend, get_status])
+        .invoke_handler(tauri::generate_handler![start_session,
+            send_message,
+            approve_tool,
+            cancel_run,
+            set_backend,
+            get_status,
+            list_sessions,
+            load_session,
+            delete_session,
+            set_auto_approve,
+            undo_plan,
+            list_plans
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

@@ -1,0 +1,13 @@
+id = "code-04"
+category = "code"
+fixture = "code-dates"
+step_cap = 16
+prompt = "The tests in tests/ fail. Find the bug in src/ and fix it so that `python3 -m unittest discover -s tests` passes. Do not change the tests."
+
+[[checks]]
+kind = "command"
+run = "python3 -m unittest discover -s tests"
+
+[[checks]]
+kind = "unchanged"
+path = "tests/test_main.py"

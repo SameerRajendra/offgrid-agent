@@ -1,4 +1,4 @@
-//! Headless runner: `agent chat "<prompt>"`, `agent chat` (REPL), `agent health`.
+//! Headless runner: `agent chat "<prompt>"`, `agent chat` (REPL), `agent sessions`, `agent health`.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -42,9 +42,39 @@ enum Cmd {
         /// Shortcut for --profile think.
         #[arg(long)]
         think: bool,
+        /// Resume a stored session (see `agent sessions`).
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Revert a plan (an organize batch or a file edit) by its id.
+    Undo { plan_id: String },
+    /// List stored sessions, most recent first.
+    Sessions {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Check the backend, the model, the sandbox distro and the workspace.
     Health,
+    /// Run the offline eval suite (evals/tasks) headless, every call approved.
+    Eval {
+        /// Only tasks whose id matches this glob, e.g. "code-*".
+        #[arg(long)]
+        tasks: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        /// Attempts per task.
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        /// Folder with tasks/ and fixtures/ (default: evals/ next to configs/).
+        #[arg(long)]
+        suite: Option<PathBuf>,
+        /// Also copy the report here (e.g. docs/benchmarks/m2-baseline.md).
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Run only the checks on untouched fixtures (each task should fail).
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn load_config(path: Option<PathBuf>) -> Result<AgentConfig> {
@@ -59,11 +89,53 @@ async fn main() -> Result<()> {
     let cfg = load_config(cli.config)?;
     match cli.cmd {
         Cmd::Health => health(&cfg).await,
-        Cmd::Chat { prompt, yes, profile, think } => {
+        Cmd::Chat { prompt, yes, profile, think, session } => {
             let profile = if think { Some("think".to_string()) } else { profile };
-            chat(&cfg, prompt.join(" "), yes, profile).await
+            chat(&cfg, prompt.join(" "), yes, profile, session).await
+        }
+        Cmd::Sessions { limit } => sessions(&cfg, limit),
+        Cmd::Eval { tasks, profile, repeat, suite, baseline, dry_run } => {
+            let suite = suite.unwrap_or_else(|| cfg.source.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(".")).join("evals"));
+            let opts = evals::EvalOptions { tasks_dir: suite.join("tasks"), fixtures_dir: suite.join("fixtures"), filter: tasks, profile, repeat, dry_run };
+            let report = evals::run_evals(&cfg, &opts, |line| {
+                let c = if line.starts_with("PASS") { GREEN } else { RED };
+                println!("{c}{}{RESET}{}", &line[..4], &line[4..]);
+            })
+            .await?;
+            let passed = report.results.iter().filter(|r| r.passed).count();
+            println!("\n{} passed of {} · report {}", passed, report.results.len(), report.path.display());
+            if let Some(b) = baseline {
+                if let Some(d) = b.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+                std::fs::write(&b, &report.markdown)?;
+                println!("baseline written to {}", b.display());
+            }
+            Ok(())
+        }
+        Cmd::Undo { plan_id } => {
+            let store = cfg.open_store()?;
+            let roots = tools::AllowedRoots::new(&cfg.workspace.path, &cfg.workspace.extra_roots, &cfg.sandbox.mount)?;
+            match tools::journal::undo_plan(&store, &roots, &plan_id) {
+                Ok(msg) => println!("{GREEN}✓{RESET} {msg}"),
+                Err(e) => println!("{RED}✗{RESET} {e}"),
+            }
+            Ok(())
         }
     }
+}
+
+fn sessions(cfg: &AgentConfig, limit: usize) -> Result<()> {
+    let store = cfg.open_store()?;
+    let rows = store.list_sessions(limit)?;
+    if rows.is_empty() {
+        println!("no sessions yet");
+    }
+    for r in rows {
+        let when = r.updated_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
+        println!("{CYAN}{}{RESET}  {DIM}{when} · {} msgs · {}{RESET}  {}", r.id, r.message_count, r.profile, r.title);
+    }
+    Ok(())
 }
 
 async fn health(cfg: &AgentConfig) -> Result<()> {
@@ -84,7 +156,58 @@ async fn health(cfg: &AgentConfig) -> Result<()> {
     let ws = cfg.workspace.path.is_dir();
     println!("workspace  {} {}", if ws { format!("{GREEN}ok{RESET}") } else { format!("{RED}missing{RESET}") }, cfg.workspace.path.display());
     println!("traces     {}", cfg.traces_dir().display());
+    match cfg.open_store() {
+        Ok(st) => println!("store      {GREEN}ok{RESET} {} ({} sessions)", cfg.data.dir.join("agent.db").display(), st.list_sessions(10_000)?.len()),
+        Err(e) => println!("store      {RED}error{RESET} {e:#}"),
+    }
+    match cfg.connect_mcp().await {
+        Ok(hub) if hub.status.is_empty() => println!("mcp        none configured ({})", cfg.agent.mcp_config.display()),
+        Ok(hub) => {
+            for s in &hub.status {
+                match &s.error {
+                    None => println!("mcp        {GREEN}ok{RESET} {} ({} tools: {})", s.name, s.tools.len(), s.tools.join(", ")),
+                    Some(e) => println!("mcp        {RED}down{RESET} {}: {e}", s.name),
+                }
+            }
+        }
+        Err(e) => println!("mcp        {RED}error{RESET} {e:#}"),
+    }
     Ok(())
+}
+
+fn print_preview(p: Option<&tools::Preview>) {
+    match p {
+        Some(tools::Preview::Diff { diff, .. }) => {
+            for l in diff.lines().take(80) {
+                let c = if l.starts_with('+') && !l.starts_with("+++") {
+                    GREEN
+                } else if l.starts_with('-') && !l.starts_with("---") {
+                    RED
+                } else {
+                    DIM
+                };
+                println!("    {c}{l}{RESET}");
+            }
+        }
+        Some(tools::Preview::Command { text, .. }) => {
+            for l in text.lines().take(40) {
+                println!("    {DIM}{l}{RESET}");
+            }
+        }
+        Some(tools::Preview::Tree { before, after, ops }) => {
+            println!("    {DIM}before:{RESET}\n{}", indent(before));
+            println!("    {DIM}after:{RESET}\n{}", indent(after));
+            for o in ops {
+                println!("    {CYAN}{o}{RESET}");
+            }
+        }
+        Some(tools::Preview::Invalid { reason }) => println!("    {RED}{reason}{RESET}"),
+        None => {}
+    }
+}
+
+fn indent(s: &str) -> String {
+    s.lines().map(|l| format!("      {l}")).collect::<Vec<_>>().join("\n")
 }
 
 fn ask_line(prompt: &str) -> Option<String> {
@@ -97,11 +220,23 @@ fn ask_line(prompt: &str) -> Option<String> {
     }
 }
 
-async fn chat(cfg: &AgentConfig, first: String, yes: bool, profile: Option<String>) -> Result<()> {
+async fn chat(cfg: &AgentConfig, first: String, yes: bool, profile: Option<String>, resume: Option<String>) -> Result<()> {
     let approver = Arc::new(ChannelApprover::new());
-    let agent = Arc::new(build_agent(cfg, approver.clone(), profile.as_deref())?);
+    let store = Arc::new(cfg.open_store()?);
+    let hub = cfg.connect_mcp().await?;
+    for s in hub.status.iter().filter(|s| !s.ok) {
+        println!("{YELLOW}MCP server {} is unavailable: {}{RESET}", s.name, s.error.as_deref().unwrap_or("?"));
+    }
+    let agent = Arc::new(build_agent(cfg, approver.clone(), profile.as_deref(), Some(store.clone()), &hub.tools)?);
     let interactive = first.trim().is_empty();
-    let mut session = Session::new();
+    let mut session = match resume {
+        Some(id) => {
+            let s = Session::load(&store, &id)?.with_context(|| format!("no session {id}; see `agent sessions`"))?;
+            println!("{DIM}resumed {} ({} messages){RESET}", s.id, s.history.len());
+            s
+        }
+        None => Session { auto_approve_writes: cfg.agent.auto_approve_writes, ..Session::new() },
+    };
     let mut next = if interactive { None } else { Some(first) };
     if interactive {
         println!("{DIM}session {} · profile {} · Ctrl-C cancels a run · empty line or Ctrl-Z quits{RESET}", session.id, agent.settings.profile.name);
@@ -160,22 +295,44 @@ async fn run_once(agent: Arc<agent_core::Agent>, approver: Arc<ChannelApprover>,
                         channel = None;
                         println!("{RESET}\n{CYAN}→ {tool}{RESET} {DIM}{} [{risk:?}]{RESET}", serde_json::to_string(&args).unwrap_or_default());
                     }
-                    AgentEvent::ToolCallProposed { call_id, tool, args, .. } => {
+                    AgentEvent::ToolCallProposed { call_id, tool, args, preview, .. } => {
+                        print_preview(preview.as_ref());
                         let decision = if yes {
                             println!("  {YELLOW}auto-approved (--yes){RESET}");
                             Decision::Allow
                         } else {
-                            let q = format!("  {YELLOW}Allow {tool} {}? [y/N] {RESET}", serde_json::to_string(&args).unwrap_or_default());
-                            match tokio::task::spawn_blocking(move || ask_line(&q)).await.ok().flatten() {
-                                Some(a) if a.trim().eq_ignore_ascii_case("y") || a.trim().eq_ignore_ascii_case("yes") => Decision::Allow,
+                            let q = format!("  {YELLOW}Allow {tool}? [y]es / [N]o / [e]dit args {RESET}");
+                            match tokio::task::spawn_blocking(move || ask_line(&q)).await.ok().flatten().map(|a| a.trim().to_lowercase()) {
+                                Some(a) if a == "y" || a == "yes" => Decision::Allow,
+                                Some(a) if a == "e" || a == "edit" => {
+                                    let current = serde_json::to_string(&args).unwrap_or_default();
+                                    let q = format!("  current: {current}\n  new args (JSON on one line, empty keeps them): ");
+                                    match tokio::task::spawn_blocking(move || ask_line(&q)).await.ok().flatten() {
+                                        Some(l) if !l.trim().is_empty() => match serde_json::from_str(&l) {
+                                            Ok(v) => Decision::EditArgs { args: v },
+                                            Err(e) => {
+                                                println!("  {RED}not JSON ({e}); denied{RESET}");
+                                                Decision::Deny { reason: Some("the user's edit was not valid JSON".into()) }
+                                            }
+                                        },
+                                        _ => Decision::Allow,
+                                    }
+                                }
                                 _ => Decision::Deny { reason: None },
                             }
                         };
                         approver.resolve(&call_id, decision);
                     }
-                    AgentEvent::ToolResult { ok, summary, duration_ms, .. } => {
+                    AgentEvent::ToolResult { ok, summary, duration_ms, artifact, plan_id, .. } => {
                         let (c, m) = if ok { (GREEN, "✓") } else { (RED, "✗") };
-                        println!("  {c}{m}{RESET} {summary} {DIM}({duration_ms} ms){RESET}");
+                        let mut art = artifact.map(|h| format!(" · full output {h}")).unwrap_or_default();
+                        if let Some(p) = plan_id {
+                            art.push_str(&format!(" · undo: agent undo {p}"));
+                        }
+                        println!("  {c}{m}{RESET} {summary} {DIM}({duration_ms} ms{art}){RESET}");
+                    }
+                    AgentEvent::ContextCompacted { summarized_messages, tokens_before, tokens_after, .. } => {
+                        println!("{RESET}\n{YELLOW}⟲ context compacted:{RESET} {DIM}{summarized_messages} messages summarized, ~{tokens_before} → ~{tokens_after} tokens{RESET}");
                     }
                     AgentEvent::StepMetrics { step, metrics: m, .. } => {
                         let cached = m.cached_tokens.map(|c| format!(", cached {c}")).unwrap_or_default();

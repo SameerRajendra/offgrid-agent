@@ -15,9 +15,11 @@ use tools::util::truncate_head_tail;
 use tools::{AllowedRoots, RiskTier, SandboxConfig, ToolCtx, ToolRegistry, ToolResult};
 
 use crate::approver::{ApprovalRequest, Approver, Decision};
+use crate::context::{self, Calibration, ContextSettings};
 use crate::events::{AgentEvent, RunStatus, StepMetrics};
 use crate::prompt::{PromptBuilder, wrap_tool_output};
 use crate::trace::{TraceRecord, TraceWriter};
+use store::{StepRow, Store, ToolCallRow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoopState {
@@ -38,17 +40,61 @@ pub struct LoopSettings {
     pub max_tool_output_chars: usize,
     pub auto_approve_writes: bool,
     pub profile: SamplingProfile,
+    pub context: ContextSettings,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     pub history: Vec<ChatMessage>,
+    /// Write-tier calls run without asking in this session (Dangerous always asks).
+    #[serde(default)]
+    pub auto_approve_writes: bool,
+    /// Chars-per-token measured on this session's last request.
+    #[serde(skip)]
+    pub calibration: Option<Calibration>,
 }
 
 impl Session {
     pub fn new() -> Self {
-        Self { id: format!("s_{}", short_id()), history: Vec::new() }
+        Self { id: format!("s_{}", short_id()), history: Vec::new(), auto_approve_writes: false, calibration: None }
+    }
+
+    /// Loads a stored session with its history; `None` when the id is unknown.
+    pub fn load(store: &Store, id: &str) -> anyhow::Result<Option<Self>> {
+        let Some(row) = store.get_session(id)? else { return Ok(None) };
+        let mut history = Vec::new();
+        for v in store.load_messages(id)? {
+            history.push(serde_json::from_value(v)?);
+        }
+        Ok(Some(Self { id: row.id, history, auto_approve_writes: row.auto_approve_writes, calibration: None }))
+    }
+}
+
+/// How a tool call was decided, for the audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallDecision {
+    /// Ran without asking (Read tier, or Write with auto-approve).
+    Auto,
+    Allow,
+    /// Allowed with arguments the user edited.
+    Edit,
+    Deny,
+    /// Never reached approval: unknown tool, unparseable call.
+    Refused,
+    Cancelled,
+}
+
+impl CallDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Allow => "allow",
+            Self::Edit => "edit",
+            Self::Deny => "deny",
+            Self::Refused => "refused",
+            Self::Cancelled => "cancelled",
+        }
     }
 }
 
@@ -76,9 +122,19 @@ pub struct Agent {
     pub prompt: Arc<PromptBuilder>,
     pub approver: Arc<dyn Approver>,
     pub trace: Option<Arc<TraceWriter>>,
+    /// Sessions, runs, steps and tool calls are persisted here when set.
+    pub store: Option<Arc<Store>>,
     pub roots: Arc<AllowedRoots>,
     pub sandbox: SandboxConfig,
     pub settings: LoopSettings,
+}
+
+struct CallOutcome {
+    result: ToolResult,
+    ms: u64,
+    decision: CallDecision,
+    risk: Option<RiskTier>,
+    args: serde_json::Value,
 }
 
 struct StepOutput {
@@ -112,11 +168,31 @@ impl Run<'_> {
 }
 
 impl Agent {
-    fn needs_approval(&self, risk: RiskTier) -> bool {
+    fn needs_approval(&self, risk: RiskTier, auto_approve_writes: bool) -> bool {
         match risk {
             RiskTier::Read => false,
-            RiskTier::Write => !self.settings.auto_approve_writes,
+            RiskTier::Write => !(self.settings.auto_approve_writes || auto_approve_writes),
             RiskTier::Dangerous => true,
+        }
+    }
+
+    /// Appends to the history and persists the message.
+    fn push(&self, session: &mut Session, msg: ChatMessage) {
+        session.history.push(msg);
+        if let Some(st) = &self.store {
+            let seq = session.history.len() - 1;
+            let v = serde_json::to_value(&session.history[seq]).unwrap_or_default();
+            if let Err(e) = st.put_message(&session.id, seq, &v) {
+                tracing::warn!("store: saving message failed: {e:#}");
+            }
+        }
+    }
+
+    fn store_do(&self, what: &str, f: impl FnOnce(&Store) -> anyhow::Result<()>) {
+        if let Some(st) = &self.store
+            && let Err(e) = f(st)
+        {
+            tracing::warn!("store: {what} failed: {e:#}");
         }
     }
 
@@ -130,10 +206,25 @@ impl Agent {
     pub async fn run_with_id(&self, run_id: String, session: &mut Session, user_text: &str, events: &UnboundedSender<AgentEvent>, cancel: CancellationToken) -> RunSummary {
         let mut run = Run { run_id, session_id: session.id.clone(), events, state: LoopState::Idle };
         run.emit(AgentEvent::RunStarted { run_id: run.run_id.clone(), session_id: run.session_id.clone() });
-        session.history.push(ChatMessage::user(user_text));
+        let profile = self.settings.profile.name.clone();
+        self.store_do("recording run start", |st| {
+            let row = st.create_session(&session.id, &profile, session.auto_approve_writes)?;
+            st.set_session_profile(&session.id, &profile)?;
+            if row.title.is_empty() {
+                st.set_session_title(&session.id, &session_title(user_text))?;
+            }
+            st.start_run(&run.run_id, &session.id, &profile, user_text)
+        });
+        self.push(session, ChatMessage::user(user_text));
 
         let mut steps = 0u32;
         let mut total_tokens = 0u64;
+        // Read-only calls already made in this run, keyed by name and arguments,
+        // so an exact repeat is refused instead of looping. Cleared whenever a
+        // call that may change something runs.
+        let mut seen_reads: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        // Calls the user denied in this run; an identical repeat is refused without asking again.
+        let mut denied: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut last_answer = String::new();
         let (status, error) = loop {
             if cancel.is_cancelled() {
@@ -146,7 +237,10 @@ impl Agent {
             run.to(LoopState::Generating);
             run.emit(AgentEvent::StepStarted { run_id: run.run_id.clone(), step: steps });
 
-            let req = ChatRequest { messages: self.prompt.build(&session.history), tools: self.prompt.tools().to_vec(), sampling: self.settings.profile.clone() };
+            self.maybe_compact(session, &run, &cancel).await;
+            let messages = self.prompt.build(&session.history);
+            let sent_chars = context::request_chars(&messages, self.prompt.tools());
+            let req = ChatRequest { messages, tools: self.prompt.tools().to_vec(), sampling: self.settings.profile.clone() };
             let out = match self.generate(req, &run, &cancel).await {
                 Ok(o) => o,
                 Err(StepError::Cancelled) => {
@@ -159,6 +253,9 @@ impl Agent {
                 }
             };
             total_tokens += out.usage.prompt_tokens + out.usage.completion_tokens;
+            if out.usage.prompt_tokens > 0 {
+                session.calibration = Some(Calibration { prompt_tokens: out.usage.prompt_tokens, chars: sent_chars });
+            }
             run.emit(AgentEvent::StepMetrics { run_id: run.run_id.clone(), step: steps, metrics: StepMetrics::from(&out.timings) });
 
             let mut answer = out.answer.trim().to_string();
@@ -168,7 +265,7 @@ impl Agent {
                 answer = out.thinking.trim().to_string();
                 run.emit(AgentEvent::TokenDelta { run_id: run.run_id.clone(), channel: Channel::Answer, text: answer.clone() });
             }
-            session.history.push(ChatMessage::assistant((!answer.is_empty()).then(|| answer.clone()), out.calls.clone()));
+            self.push(session, ChatMessage::assistant((!answer.is_empty()).then(|| answer.clone()), out.calls.clone()));
             if out.calls.is_empty() {
                 last_answer = answer;
                 self.write_trace(&run, steps, &out.timings, None, 0, "answer");
@@ -180,11 +277,68 @@ impl Agent {
             for call in &out.calls {
                 run.to(LoopState::ToolCallParsed);
                 // `ms` is execution time only; time spent waiting for approval is excluded.
-                let (result, ms) = self.handle_call(call, &mut run, &cancel).await;
+                let key = format!("{}\u{0}{}", call.name, call.args);
+                let CallOutcome { result, ms, decision, risk, args } = match seen_reads.get(&key) {
+                    _ if denied.contains(&key) => CallOutcome {
+                        result: ToolResult::err(format!(
+                            "the user already denied this exact {} call in this turn; it was not asked again. Do not retry it: continue without it, or tell the user what you could not do.",
+                            call.name
+                        )),
+                        ms: 0,
+                        decision: CallDecision::Refused,
+                        risk: self.tools.get(&call.name).map(|t| t.risk()),
+                        args: call.args.clone(),
+                    },
+                    Some(&at) if self.tools.get(&call.name).is_some_and(|t| t.risk() == RiskTier::Read) => CallOutcome {
+                        result: ToolResult::err(format!(
+                            "you already called {} with exactly these arguments in step {at}; its result is above. Do not repeat it: use that result, change the arguments, or answer.",
+                            call.name
+                        )),
+                        ms: 0,
+                        decision: CallDecision::Refused,
+                        risk: Some(RiskTier::Read),
+                        args: call.args.clone(),
+                    },
+                    _ => self.handle_call(call, &mut run, session.auto_approve_writes, &cancel).await,
+                };
+                if decision == CallDecision::Deny {
+                    denied.insert(key.clone());
+                }
+                match risk {
+                    Some(RiskTier::Read) if result.ok => {
+                        seen_reads.entry(key).or_insert(steps);
+                    }
+                    Some(RiskTier::Read) | None => {}
+                    Some(_) if decision != CallDecision::Deny && decision != CallDecision::Refused => seen_reads.clear(),
+                    Some(_) => {}
+                }
                 tool_ms += ms;
                 run.to(LoopState::Appending);
-                let (body, truncated) = truncate_head_tail(&result.content, self.settings.max_tool_output_chars);
-                session.history.push(ChatMessage::tool(&call.id, wrap_tool_output(&call.name, &call.id, result.ok, &body)));
+                let (mut body, truncated) = truncate_head_tail(&result.content, self.settings.max_tool_output_chars);
+                // The full text goes to the artifact store; the model can page through it.
+                let artifact = if truncated { self.store.as_ref().and_then(|st| st.artifacts().put(&result.content).ok()) } else { None };
+                if let Some(h) = &artifact {
+                    body.push_str(&format!("\n[output truncated; full text: artifact {h}, read more with artifact_read]"));
+                }
+                self.push(session, ChatMessage::tool(&call.id, wrap_tool_output(&call.name, &call.id, result.ok, artifact.as_deref(), &body)));
+                self.store_do("recording tool call", |st| {
+                    st.insert_tool_call(&ToolCallRow {
+                        run_id: run.run_id.clone(),
+                        call_id: call.id.clone(),
+                        session_id: run.session_id.clone(),
+                        step: steps,
+                        tool: call.name.clone(),
+                        args: args.clone(),
+                        risk: risk.map(|r| format!("{r:?}").to_lowercase()),
+                        decision: decision.as_str().to_string(),
+                        ok: result.ok,
+                        summary: result.summary.clone(),
+                        artifact: artifact.clone(),
+                        plan_id: result.plan_id.clone(),
+                        duration_ms: ms,
+                        ts: Utc::now(),
+                    })
+                });
                 run.emit(AgentEvent::ToolResult {
                     run_id: run.run_id.clone(),
                     call_id: call.id.clone(),
@@ -193,6 +347,8 @@ impl Agent {
                     summary: result.summary.clone(),
                     output: body,
                     truncated,
+                    artifact,
+                    plan_id: result.plan_id.clone(),
                     duration_ms: ms,
                 });
                 if cancel.is_cancelled() {
@@ -212,8 +368,44 @@ impl Agent {
             RunStatus::Error => LoopState::Error,
             RunStatus::Cancelled => LoopState::Cancelled,
         });
+        let status_str = serde_json::to_value(status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        self.store_do("recording run end", |st| st.finish_run(&run.run_id, &status_str, steps, total_tokens, error.as_deref()));
         run.emit(AgentEvent::RunFinished { run_id: run.run_id.clone(), status, steps, total_tokens, error: error.clone() });
         RunSummary { run_id: run.run_id, status, steps, total_tokens, answer: last_answer, error }
+    }
+
+    /// Compacts the oldest turns when the next request would pass the threshold.
+    async fn maybe_compact(&self, session: &mut Session, run: &Run<'_>, cancel: &CancellationToken) {
+        let cs = &self.settings.context;
+        let budget = cs.budget(self.settings.profile.max_tokens);
+        let chars = context::request_chars(&self.prompt.build(&session.history), self.prompt.tools());
+        let before = context::estimate_tokens(chars, session.calibration);
+        if (before as f64) <= cs.compact_ratio * budget as f64 {
+            return;
+        }
+        let cpt = session.calibration.map_or(context::DEFAULT_CHARS_PER_TOKEN, |c| c.chars_per_token());
+        // The fixed prefix (system prompt and tool schemas) is always sent; size the
+        // kept tail from what is left for the conversation itself.
+        let prefix_chars = context::request_chars(&self.prompt.build(&[]), self.prompt.tools());
+        let room_chars = (budget as f64 * cpt) as usize - prefix_chars.min((budget as f64 * cpt) as usize);
+        let keep_chars = (cs.keep_ratio * room_chars as f64) as usize;
+        let Some(cut) = context::choose_cut(&session.history, keep_chars) else {
+            tracing::warn!(run = %run.run_id, before, budget, "context is over the threshold but nothing can be compacted");
+            return;
+        };
+        match context::summarize(&*self.backend, &session.history[..cut], cancel).await {
+            Ok(summary) => {
+                session.history = context::compacted_history(&session.history, cut, &summary);
+                let after = context::estimate_tokens(context::request_chars(&self.prompt.build(&session.history), self.prompt.tools()), session.calibration);
+                self.store_do("saving compacted history", |st| {
+                    let msgs: Vec<_> = session.history.iter().map(|m| serde_json::to_value(m).unwrap_or_default()).collect();
+                    st.replace_messages(&session.id, &msgs)
+                });
+                tracing::info!(run = %run.run_id, cut, before, after, "compacted context");
+                run.emit(AgentEvent::ContextCompacted { run_id: run.run_id.clone(), summarized_messages: cut as u32, tokens_before: before, tokens_after: after, summary });
+            }
+            Err(e) => tracing::warn!(run = %run.run_id, "compaction failed: {e}"),
+        }
     }
 
     async fn generate(&self, req: ChatRequest, run: &Run<'_>, cancel: &CancellationToken) -> Result<StepOutput, StepError> {
@@ -247,34 +439,61 @@ impl Agent {
         }
     }
 
-    async fn handle_call(&self, call: &ToolCall, run: &mut Run<'_>, cancel: &CancellationToken) -> (ToolResult, u64) {
-        match self.check_call(call, run, cancel).await {
-            Err(refused) => (refused, 0),
-            Ok(tool) => {
+    fn tool_ctx(&self, run: &Run<'_>, call_id: &str, cancel: &CancellationToken) -> ToolCtx {
+        ToolCtx {
+            roots: self.roots.clone(),
+            sandbox: self.sandbox.clone(),
+            cancel: cancel.child_token(),
+            store: self.store.clone(),
+            session_id: run.session_id.clone(),
+            run_id: run.run_id.clone(),
+            call_id: call_id.to_string(),
+        }
+    }
+
+    /// Checks, approves and runs one call. Returns the result, execution time,
+    /// how it was decided, its tier, and the arguments it actually ran with.
+    async fn handle_call(&self, call: &ToolCall, run: &mut Run<'_>, auto_writes: bool, cancel: &CancellationToken) -> CallOutcome {
+        let ctx = self.tool_ctx(run, &call.id, cancel);
+        match self.check_call(call, run, auto_writes, &ctx, cancel).await {
+            Err((refused, decision, risk)) => CallOutcome { result: refused, ms: 0, decision, risk, args: call.args.clone() },
+            Ok((tool, decision, risk, args)) => {
                 run.to(LoopState::ExecutingTool);
-                let ctx = ToolCtx { roots: self.roots.clone(), sandbox: self.sandbox.clone(), cancel: cancel.child_token() };
                 let started = Instant::now();
-                let result = tool.execute(call.args.clone(), &ctx).await;
-                (result, started.elapsed().as_millis() as u64)
+                let mut result = tool.execute(args.clone(), &ctx).await;
+                let ms = started.elapsed().as_millis() as u64;
+                if decision == CallDecision::Edit {
+                    result.content = format!("[the user edited the arguments before it ran; it ran with: {args}]\n{}", result.content);
+                }
+                CallOutcome { result, ms, decision, risk, args }
             }
         }
     }
 
     /// Validates a call and gets approval when its tier needs it. `Err` is the
     /// result to send back to the model instead of running the tool.
-    async fn check_call(&self, call: &ToolCall, run: &mut Run<'_>, cancel: &CancellationToken) -> Result<Arc<dyn tools::Tool>, ToolResult> {
+    async fn check_call(
+        &self,
+        call: &ToolCall,
+        run: &mut Run<'_>,
+        auto_writes: bool,
+        ctx: &ToolCtx,
+        cancel: &CancellationToken,
+    ) -> Result<(Arc<dyn tools::Tool>, CallDecision, Option<RiskTier>, serde_json::Value), (ToolResult, CallDecision, Option<RiskTier>)> {
+        use CallDecision as D;
         if call.name.is_empty() {
-            return Err(ToolResult::err(format!(
-                "could not parse your tool call ({}). Emit a valid tool call.",
-                call.args_error.as_deref().unwrap_or("no tool name")
-            )));
+            return Err((
+                ToolResult::err(format!("could not parse your tool call ({}). Emit a valid tool call.", call.args_error.as_deref().unwrap_or("no tool name"))),
+                D::Refused,
+                None,
+            ));
         }
         let Some(tool) = self.tools.get(&call.name) else {
             let have: Vec<_> = self.tools.iter().map(|t| t.name()).collect();
-            return Err(ToolResult::err(format!("unknown tool {:?}; available: {}", call.name, have.join(", "))));
+            return Err((ToolResult::err(format!("unknown tool {:?}; available: {}", call.name, have.join(", "))), D::Refused, None));
         };
-        let risk = tool.risk();
-        let needs_approval = self.needs_approval(risk);
+        let risk = tool.risk_for(&call.args, ctx);
+        let needs_approval = self.needs_approval(risk, auto_writes);
         run.emit(AgentEvent::ToolCallStarted {
             run_id: run.run_id.clone(),
             call_id: call.id.clone(),
@@ -284,31 +503,49 @@ impl Agent {
             needs_approval,
         });
         if let Some(err) = &call.args_error {
-            return Err(ToolResult::err(format!("{err}. Retry the call with a valid JSON object.")));
+            return Err((ToolResult::err(format!("{err}. Retry the call with a valid JSON object.")), D::Refused, Some(risk)));
         }
-        if needs_approval {
-            run.to(LoopState::AwaitingApproval);
-            run.emit(AgentEvent::ToolCallProposed { run_id: run.run_id.clone(), call_id: call.id.clone(), tool: call.name.clone(), args: call.args.clone(), risk });
-            let req = ApprovalRequest { run_id: run.run_id.clone(), call_id: call.id.clone(), tool: call.name.clone(), args: call.args.clone(), risk };
-            let decision = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    self.approver.forget(&call.id);
-                    return Err(ToolResult::err("cancelled by user before approval"));
+        if !needs_approval {
+            return Ok((tool, D::Auto, Some(risk), call.args.clone()));
+        }
+        run.to(LoopState::AwaitingApproval);
+        let preview = tool.preview(&call.args, ctx).await;
+        run.emit(AgentEvent::ToolCallProposed {
+            run_id: run.run_id.clone(),
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            args: call.args.clone(),
+            risk,
+            preview: preview.clone(),
+        });
+        let req = ApprovalRequest { run_id: run.run_id.clone(), call_id: call.id.clone(), tool: call.name.clone(), args: call.args.clone(), risk, preview };
+        let decision = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                self.approver.forget(&call.id);
+                return Err((ToolResult::err("cancelled by user before approval"), D::Cancelled, Some(risk)));
+            }
+            d = self.approver.decide(req) => d,
+        };
+        match decision {
+            Decision::Allow => Ok((tool, D::Allow, Some(risk), call.args.clone())),
+            Decision::EditArgs { args } => {
+                // The edited call is judged again: it must not escape to a higher tier unseen.
+                let new_risk = tool.risk_for(&args, ctx);
+                if new_risk > risk {
+                    return Err((ToolResult::err(format!("the edited arguments need a higher approval tier ({new_risk:?}); the call was not run")), D::Refused, Some(new_risk)));
                 }
-                d = self.approver.decide(req) => d,
-            };
-            if let Decision::Deny { reason } = decision {
+                Ok((tool, D::Edit, Some(risk), args))
+            }
+            Decision::Deny { reason } => {
                 let why = reason.map(|r| format!(": {r}")).unwrap_or_default();
-                return Err(ToolResult::err(format!("the user denied this {} call{why}. Do not retry it; continue without it or ask the user.", call.name)));
+                Err((ToolResult::err(format!("the user denied this {} call{why}. Do not retry it; continue without it or ask the user.", call.name)), D::Deny, Some(risk)))
             }
         }
-        Ok(tool)
     }
 
     fn write_trace(&self, run: &Run<'_>, step: u32, t: &Timings, tool: Option<String>, tool_ms: u64, outcome: &str) {
-        let Some(tw) = &self.trace else { return };
-        tw.write(&TraceRecord {
+        let rec = TraceRecord {
             ts: Utc::now(),
             run_id: run.run_id.clone(),
             session_id: run.session_id.clone(),
@@ -327,8 +564,18 @@ impl Agent {
             tool,
             tool_ms,
             outcome: outcome.to_string(),
-        });
+        };
+        if let Some(tw) = &self.trace {
+            tw.write(&rec);
+        }
+        self.store_do("recording step", |st| st.insert_step(&StepRow::from(&rec)));
     }
+}
+
+/// First line of the first prompt, shortened, as the session title.
+fn session_title(text: &str) -> String {
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if line.chars().count() <= 60 { line.to_string() } else { format!("{}…", line.chars().take(59).collect::<String>()) }
 }
 
 fn round1(x: f64) -> f64 {
@@ -443,9 +690,16 @@ mod tests {
             prompt,
             approver,
             trace: Some(Arc::new(TraceWriter::new(&traces).unwrap())),
+            store: None,
             roots,
             sandbox: SandboxConfig::default(),
-            settings: LoopSettings { step_cap, max_tool_output_chars: 4000, auto_approve_writes: false, profile: SamplingProfile::default() },
+            settings: LoopSettings {
+                step_cap,
+                max_tool_output_chars: 4000,
+                auto_approve_writes: false,
+                profile: SamplingProfile::default(),
+                context: ContextSettings::default(),
+            },
         };
         Fixture { _tmp: tmp, traces, agent, mock }
     }
@@ -582,5 +836,207 @@ mod tests {
         assert_eq!(r.status, RunStatus::Done);
         assert!(s.history[2].content.as_deref().unwrap().contains("unknown tool"));
         assert!(s.history[3].content.as_deref().unwrap().contains("not JSON"));
+    }
+
+    #[tokio::test]
+    async fn session_persists_and_resumes() {
+        let mock = Mock::new(vec![
+            vec![call("c1", "fs_read", json!({"path":"README.md"})), done()],
+            vec![answer("It prints hello."), done()],
+            vec![answer("You asked about the README."), done()],
+        ]);
+        let mut f = fixture(mock, Arc::new(DenyAll), None, 8);
+        let st = Arc::new(Store::open_in_memory(&f._tmp.path().join("art")).unwrap());
+        f.agent.store = Some(st.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r1 = f.agent.run(&mut s, "summarize the README\nplease", &tx, CancellationToken::new()).await;
+        assert_eq!(r1.status, RunStatus::Done);
+
+        // A fresh process would load the session from the store.
+        let mut resumed = Session::load(&st, &s.id).unwrap().expect("stored");
+        assert_eq!(resumed.history, s.history);
+        f.agent.run(&mut resumed, "what did I ask?", &tx, CancellationToken::new()).await;
+        // The resumed request carries the whole earlier conversation.
+        let reqs = f.mock.requests.lock().unwrap();
+        assert_eq!(reqs[2].messages.len(), 1 + 4 + 1);
+        drop(reqs);
+
+        let row = st.get_session(&s.id).unwrap().unwrap();
+        assert_eq!(row.title, "summarize the README");
+        assert_eq!(row.message_count, 6);
+        let calls = st.tool_calls_for_run(&r1.run_id).unwrap();
+        assert_eq!((calls[0].tool.as_str(), calls[0].decision.as_str(), calls[0].ok), ("fs_read", "auto", true));
+        assert_eq!(st.steps_for_run(&r1.run_id).unwrap().len(), 2);
+        let status: String = st.conn().query_row("SELECT status FROM runs WHERE id = ?1", [&r1.run_id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "done");
+    }
+
+    #[tokio::test]
+    async fn long_output_goes_to_an_artifact_the_model_can_read() {
+        let mock = Mock::new(vec![
+            vec![call("c1", "fs_read", json!({"path":"big.txt"})), done()],
+            vec![call("c2", "artifact_read", json!({"handle":"PLACEHOLDER"})), done()],
+            vec![answer("found it"), done()],
+        ]);
+        let mut f = fixture(mock, Arc::new(DenyAll), None, 8);
+        let ws = f.agent.roots.workspace().to_path_buf();
+        let big: String = (1..=600).map(|i| format!("line {i:04} of the big file\n")).collect();
+        std::fs::write(ws.join("big.txt"), &big).unwrap();
+        let st = Arc::new(Store::open_in_memory(&f._tmp.path().join("art")).unwrap());
+        f.agent.store = Some(st.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        // Step 2 asks for a made-up handle: the model gets an error back, the run goes on.
+        let r = f.agent.run(&mut s, "find line 0300", &tx, CancellationToken::new()).await;
+        assert_eq!(r.status, RunStatus::Done);
+        let first = s.history[2].content.as_deref().unwrap();
+        let h = first.split("artifact=\"").nth(1).unwrap()[..10].to_string();
+        assert!(first.contains("characters truncated") && first.contains("read more with artifact_read"), "{first}");
+        let full = st.artifacts().get(&h).unwrap();
+        assert!(full.contains("line 0300 of the big file") && full.chars().count() > 4000);
+        assert!(!s.history[4].content.as_deref().unwrap().contains("ok=\"true\""), "bad handle is an error");
+        let ev = drain(&mut rx);
+        assert!(ev.iter().any(|e| matches!(e, AgentEvent::ToolResult { artifact: Some(a), .. } if *a == h)));
+        assert_eq!(st.tool_calls_for_run(&r.run_id).unwrap()[0].artifact.as_deref(), Some(h.as_str()));
+        // With a real handle artifact_read pages through it.
+        let ctx = ToolCtx { store: Some(st.clone()), ..ToolCtx::new(f.agent.roots.clone(), SandboxConfig::default()) };
+        let page = f.agent.tools.get("artifact_read").unwrap().execute(json!({"handle": h, "start_line": 300, "max_lines": 3}), &ctx).await;
+        assert!(page.content.contains("line 0300"), "{}", page.content);
+    }
+
+    #[tokio::test]
+    async fn compacts_old_turns_when_the_context_fills() {
+        let mock = Mock::new(vec![
+            vec![call("c1", "fs_read", json!({"path":"mid.txt"})), done()],
+            vec![call("c2", "fs_read", json!({"path":"mid.txt", "max_lines": 399})), done()],
+            vec![answer("The user asked to read mid.txt twice; it lists numbered rows."), done()], // summarizer
+            vec![answer("finished"), done()],
+        ]);
+        let mut f = fixture(mock, Arc::new(DenyAll), None, 8);
+        let ws = f.agent.roots.workspace().to_path_buf();
+        std::fs::write(ws.join("mid.txt"), (1..=150).map(|i| format!("row {i:03} ......................\n")).collect::<String>()).unwrap();
+        f.agent.settings.context = ContextSettings { context_tokens: 4096 + 1024, ..Default::default() }; // budget 1024
+        let st = Arc::new(Store::open_in_memory(&f._tmp.path().join("art")).unwrap());
+        f.agent.store = Some(st.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "read mid.txt twice", &tx, CancellationToken::new()).await;
+        assert_eq!(r.status, RunStatus::Done, "{:?}", r.error);
+        let ev = drain(&mut rx);
+        assert!(ev.iter().any(|e| matches!(e, AgentEvent::ContextCompacted { summarized_messages: 3, .. })), "{ev:#?}");
+        let reqs = f.mock.requests.lock().unwrap();
+        assert!(reqs[2].tools.is_empty(), "the summary call has no tools");
+        let after = reqs[3].messages[1].content.as_deref().unwrap();
+        assert!(after.starts_with("<conversation_summary>") && after.contains("read mid.txt twice"), "{after}");
+        assert_eq!(reqs[3].messages[0], reqs[0].messages[0], "system prefix unchanged");
+        drop(reqs);
+        // history: summary, assistant(c2), tool, answer; the store matches it
+        assert_eq!(s.history.len(), 4);
+        assert_eq!(st.load_messages(&s.id).unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn exact_repeat_of_a_read_call_is_refused() {
+        let mock = Mock::new(vec![
+            vec![call("c1", "fs_read", json!({"path":"README.md"})), done()],
+            vec![call("c2", "fs_read", json!({"path":"README.md"})), done()],
+            vec![answer("ok"), done()],
+        ]);
+        let f = fixture(mock, Arc::new(DenyAll), None, 8);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        f.agent.run(&mut s, "x", &tx, CancellationToken::new()).await;
+        assert!(s.history[2].content.as_deref().unwrap().contains("ok=\"true\""));
+        let second = s.history[4].content.as_deref().unwrap();
+        assert!(second.contains("already called fs_read") && second.contains("step 1"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn a_denied_call_is_not_asked_again() {
+        let args = json!({"path":"x.txt","content":"x"});
+        let mock = Mock::new(vec![
+            vec![call("c1", "fs_write", args.clone()), done()],
+            vec![call("c2", "fs_write", args.clone()), done()],
+            vec![answer("gave up"), done()],
+        ]);
+        let ap = Arc::new(Scripted::default());
+        let f = fixture(mock, ap.clone(), None, 8);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        f.agent.run(&mut s, "x", &tx, CancellationToken::new()).await;
+        assert_eq!(ap.seen.lock().unwrap().len(), 1, "asked once");
+        assert!(s.history[4].content.as_deref().unwrap().contains("already denied"));
+    }
+
+    /// Answers approvals from a script and keeps the requests.
+    #[derive(Default)]
+    struct Scripted {
+        answers: Mutex<VecDeque<Decision>>,
+        seen: Mutex<Vec<ApprovalRequest>>,
+    }
+    #[async_trait]
+    impl Approver for Scripted {
+        async fn decide(&self, req: ApprovalRequest) -> Decision {
+            self.seen.lock().unwrap().push(req);
+            self.answers.lock().unwrap().pop_front().unwrap_or(Decision::Deny { reason: None })
+        }
+    }
+
+    #[tokio::test]
+    async fn write_needs_approval_with_a_diff_and_edited_args_run() {
+        let mock = Mock::new(vec![
+            vec![call("w1", "fs_patch", json!({"path":"README.md","old_text":"It prints hello.","new_text":"It prints bye."})), done()],
+            vec![answer("changed"), done()],
+        ]);
+        let ap = Arc::new(Scripted::default());
+        ap.answers.lock().unwrap().push_back(Decision::EditArgs {
+            args: json!({"path":"README.md","old_text":"It prints hello.","new_text":"It prints goodbye."}),
+        });
+        let mut f = fixture(mock, ap.clone(), None, 8);
+        let st = Arc::new(Store::open_in_memory(&f._tmp.path().join("art")).unwrap());
+        f.agent.store = Some(st.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "change the README", &tx, CancellationToken::new()).await;
+        assert_eq!(r.status, RunStatus::Done);
+        let seen = ap.seen.lock().unwrap();
+        assert_eq!(seen[0].risk, RiskTier::Write);
+        match &seen[0].preview {
+            Some(tools::Preview::Diff { diff, added: 1, removed: 1, .. }) => assert!(diff.contains("+It prints bye.") && diff.contains("-It prints hello."), "{diff}"),
+            other => panic!("expected a diff preview, got {other:?}"),
+        }
+        drop(seen);
+        let readme = std::fs::read_to_string(f.agent.roots.workspace().join("README.md")).unwrap();
+        assert!(readme.contains("It prints goodbye."), "the edited args ran: {readme}");
+        assert!(s.history[2].content.as_deref().unwrap().contains("the user edited the arguments"));
+        let call = &st.tool_calls_for_run(&r.run_id).unwrap()[0];
+        assert_eq!(call.decision, "edit");
+        assert_eq!(call.args["new_text"], "It prints goodbye.");
+        let plan = call.plan_id.clone().expect("journaled");
+        let ev = drain(&mut rx);
+        assert!(ev.iter().any(|e| matches!(e, AgentEvent::ToolResult { plan_id: Some(p), .. } if *p == plan)));
+        // undo restores the file
+        tools::journal::undo_plan(&st, &f.agent.roots, &plan).unwrap();
+        assert!(std::fs::read_to_string(f.agent.roots.workspace().join("README.md")).unwrap().contains("It prints hello."));
+    }
+
+    #[tokio::test]
+    async fn session_auto_approve_runs_writes_but_not_dangerous_calls() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let mock = Mock::new(vec![
+            vec![call("w1", "fs_write", json!({"path":"notes.txt","content":"hi\n"})), call("d1", "danger", json!({})), done()],
+            vec![answer("ok"), done()],
+        ]);
+        let ap = Arc::new(Scripted::default());
+        let f = fixture(mock, ap.clone(), Some(Arc::new(Danger(ran.clone()))), 8);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session { auto_approve_writes: true, ..Session::new() };
+        f.agent.run(&mut s, "x", &tx, CancellationToken::new()).await;
+        assert!(f.agent.roots.workspace().join("notes.txt").exists(), "write ran without asking");
+        let seen = ap.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "only the dangerous call asked");
+        assert_eq!(seen[0].tool, "danger");
+        assert!(!ran.load(Ordering::SeqCst), "denied by the script");
     }
 }

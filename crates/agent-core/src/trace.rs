@@ -1,5 +1,5 @@
 //! One JSONL record per agent step: `<data>/traces/YYYY-MM-DD.jsonl`.
-//! SQLite mirroring comes with the store crate in M2.
+//! The same record goes to the `steps` table in SQLite (see `store::StepRow`).
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -63,6 +63,31 @@ impl TraceWriter {
         let res = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| writeln!(f, "{line}"));
         if let Err(e) = res {
             tracing::warn!("trace write to {} failed: {e}", path.display());
+        }
+    }
+}
+
+impl From<&TraceRecord> for store::StepRow {
+    fn from(r: &TraceRecord) -> Self {
+        store::StepRow {
+            run_id: r.run_id.clone(),
+            step: r.step,
+            session_id: r.session_id.clone(),
+            ts: r.ts,
+            backend: r.backend.clone(),
+            model: r.model.clone(),
+            profile: r.profile.clone(),
+            thinking: r.thinking,
+            prompt_tokens: r.prompt_tokens,
+            cached_tokens: r.cached_tokens,
+            prefill_ms: r.prefill_ms,
+            ttft_ms: r.ttft_ms,
+            decode_tokens: r.decode_tokens,
+            decode_ms: r.decode_ms,
+            timing_source: serde_json::to_value(r.timing_source).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+            tool: r.tool.clone(),
+            tool_ms: r.tool_ms,
+            outcome: r.outcome.clone(),
         }
     }
 }

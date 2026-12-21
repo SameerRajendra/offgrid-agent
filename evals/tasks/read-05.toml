@@ -1,0 +1,8 @@
+id = "read-05"
+category = "read"
+fixture = "documents"
+prompt = "How many units of Widget B are in stock according to data/inventory.xlsx?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["37"]

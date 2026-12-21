@@ -1,0 +1,19 @@
+id = "edit-01"
+category = "edits"
+fixture = "project"
+prompt = "README.md has a spelling mistake: 'recieve'. Fix it."
+
+[[checks]]
+kind = "file_contains"
+path = "README.md"
+text = "will receive"
+
+[[checks]]
+kind = "file_not_contains"
+path = "README.md"
+text = "recieve"
+
+[[checks]]
+kind = "file_contains"
+path = "README.md"
+text = "port 8080"

@@ -5,7 +5,7 @@
 use backends::{Channel, TimingSource, Timings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tools::RiskTier;
+use tools::{Preview, RiskTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,8 +54,23 @@ pub enum AgentEvent {
     /// Every tool call, for the UI's tool card.
     ToolCallStarted { run_id: String, call_id: String, tool: String, args: Value, risk: RiskTier, needs_approval: bool },
     /// A call that waits for `approve_tool`.
-    ToolCallProposed { run_id: String, call_id: String, tool: String, args: Value, risk: RiskTier },
-    ToolResult { run_id: String, call_id: String, tool: String, ok: bool, summary: String, output: String, truncated: bool, duration_ms: u64 },
+    ToolCallProposed { run_id: String, call_id: String, tool: String, args: Value, risk: RiskTier, preview: Option<Preview> },
+    ToolResult {
+        run_id: String,
+        call_id: String,
+        tool: String,
+        ok: bool,
+        summary: String,
+        output: String,
+        truncated: bool,
+        /// Handle of the full output when it was truncated.
+        artifact: Option<String>,
+        /// Set when the call changed files and can be undone.
+        plan_id: Option<String>,
+        duration_ms: u64,
+    },
+    /// The oldest turns were replaced by a summary.
+    ContextCompacted { run_id: String, summarized_messages: u32, tokens_before: u64, tokens_after: u64, summary: String },
     StepMetrics { run_id: String, step: u32, metrics: StepMetrics },
     RunFinished { run_id: String, status: RunStatus, steps: u32, total_tokens: u64, error: Option<String> },
 }

@@ -1,0 +1,7 @@
+id = "sh-06"
+category = "shell"
+prompt = "Use Python to create data/squares.csv with a header row n,square and the rows for n from 1 to 20."
+
+[[checks]]
+kind = "command"
+run = "python3 -c \"import csv; r=list(csv.reader(open('data/squares.csv'))); assert r[0]==['n','square'] and len(r)==21 and r[20]==['20','400'], r[:3]\""

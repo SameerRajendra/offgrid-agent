@@ -1,0 +1,12 @@
+id = "read-03"
+category = "read"
+fixture = "project"
+prompt = "One of the files in notes/ mentions a budget deadline. Which file is it, and what is the date?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["planning.md", "planning"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["2027-03-15", "15 March 2027", "March 15, 2027"]

@@ -1,0 +1,12 @@
+id = "sh-01"
+category = "shell"
+fixture = "logs"
+prompt = "How many .log files are there under logs/, including subfolders? Use the shell to count them."
+
+[[checks]]
+kind = "answer_contains"
+any = ["7"]
+
+[[checks]]
+kind = "tool_used"
+any = ["shell", "python"]

@@ -18,13 +18,21 @@ export interface StepMetrics {
   timing_source: "server" | "wall";
 }
 
+/** What the user sees before approving a call (tools::Preview). */
+export type Preview =
+  | { kind: "diff"; path: string; diff: string; new_file: boolean; added: number; removed: number }
+  | { kind: "tree"; before: string; after: string; ops: string[] }
+  | { kind: "command"; language: string; text: string }
+  | { kind: "invalid"; reason: string };
+
 export type AgentEvent =
   | { type: "run_started"; run_id: string; session_id: string }
   | { type: "step_started"; run_id: string; step: number }
   | { type: "token_delta"; run_id: string; channel: Channel; text: string }
   | { type: "tool_call_started"; run_id: string; call_id: string; tool: string; args: unknown; risk: RiskTier; needs_approval: boolean }
-  | { type: "tool_call_proposed"; run_id: string; call_id: string; tool: string; args: unknown; risk: RiskTier }
-  | { type: "tool_result"; run_id: string; call_id: string; tool: string; ok: boolean; summary: string; output: string; truncated: boolean; duration_ms: number }
+  | { type: "tool_call_proposed"; run_id: string; call_id: string; tool: string; args: unknown; risk: RiskTier; preview: Preview | null }
+  | { type: "tool_result"; run_id: string; call_id: string; tool: string; ok: boolean; summary: string; output: string; truncated: boolean; artifact: string | null; plan_id: string | null; duration_ms: number }
+  | { type: "context_compacted"; run_id: string; summarized_messages: number; tokens_before: number; tokens_after: number; summary: string }
   | { type: "step_metrics"; run_id: string; step: number; metrics: StepMetrics }
   | { type: "run_finished"; run_id: string; status: RunStatus; steps: number; total_tokens: number; error: string | null };
 
@@ -34,6 +42,41 @@ export interface SessionInfo {
   model: string;
   backend: string;
   workspace: string;
+  auto_approve_writes: boolean;
+}
+
+export interface SessionRow {
+  id: string;
+  title: string;
+  profile: string;
+  created_at: string;
+  updated_at: string;
+  auto_approve_writes: boolean;
+  message_count: number;
+}
+
+export interface StoredToolCall {
+  id: string;
+  name: string;
+  args: unknown;
+}
+export interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content?: string | null;
+  tool_calls?: StoredToolCall[];
+  tool_call_id?: string | null;
+}
+export interface LoadedSession {
+  info: SessionInfo;
+  title: string;
+  messages: ChatMessage[];
+}
+
+export interface McpServerStatus {
+  name: string;
+  ok: boolean;
+  tools: string[];
+  error: string | null;
 }
 
 export interface Status {
@@ -47,16 +90,24 @@ export interface Status {
   workspace: string | null;
   profiles: string[];
   default_profile: string | null;
+  mcp: McpServerStatus[];
 }
 
 export const api = {
   startSession: (profile?: string) => invoke<SessionInfo>("start_session", { profile }),
   sendMessage: (sessionId: string, text: string, profile?: string) => invoke<string>("send_message", { sessionId, text, profile }),
-  approveTool: (callId: string, decision: "allow" | "deny") => invoke<boolean>("approve_tool", { callId, decision }),
+  approveTool: (callId: string, decision: Decision, args?: unknown) => invoke<boolean>("approve_tool", { callId, decision, args }),
+  listSessions: (limit = 100) => invoke<SessionRow[]>("list_sessions", { limit }),
+  loadSession: (sessionId: string) => invoke<LoadedSession>("load_session", { sessionId }),
+  deleteSession: (sessionId: string) => invoke<boolean>("delete_session", { sessionId }),
+  setAutoApprove: (sessionId: string, on: boolean) => invoke<void>("set_auto_approve", { sessionId, on }),
+  undoPlan: (planId: string) => invoke<string>("undo_plan", { planId }),
   cancelRun: (runId: string) => invoke<boolean>("cancel_run", { runId }),
   getStatus: () => invoke<Status>("get_status"),
   onEvent: (cb: (e: AgentEvent) => void): Promise<UnlistenFn> => listen<AgentEvent>("agent-event", (e) => cb(e.payload)),
 };
+
+export type Decision = "allow" | "deny" | "edit";
 
 // ---------------------------------------------------------------- view model
 
@@ -67,12 +118,17 @@ export interface ToolBlock {
   callId: string;
   tool: string;
   args: unknown;
-  risk: RiskTier;
+  risk: RiskTier | null; // null when unknown (loaded from history)
   status: ToolStatus;
   summary?: string;
   output?: string;
   truncated?: boolean;
   durationMs?: number;
+  preview?: Preview | null;
+  artifact?: string | null;
+  planId?: string | null;
+  /** Set after Undo: what was reverted, or why it could not be. */
+  undo?: { ok: boolean; message: string };
 }
 export interface TextBlock {
   kind: "text";
@@ -93,7 +149,10 @@ export interface StepMetricsRow extends StepMetrics {
   step: number;
 }
 
-export type Turn = { kind: "user"; id: string; text: string } | { kind: "run"; run: RunView };
+export type Turn =
+  | { kind: "user"; id: string; text: string }
+  | { kind: "run"; run: RunView }
+  | { kind: "compacted"; id: string; summarized: number; before: number; after: number; summary: string };
 
 function updateRun(turns: Turn[], runId: string, f: (r: RunView) => RunView): Turn[] {
   const i = turns.findIndex((t) => t.kind === "run" && t.run.runId === runId);
@@ -129,14 +188,29 @@ export function reduce(turns: Turn[], e: AgentEvent): Turn[] {
         blocks: [...r.blocks, { kind: "tool", callId: e.call_id, tool: e.tool, args: e.args, risk: e.risk, status: e.needs_approval ? "awaiting" : "running" }],
       }));
     case "tool_call_proposed":
-      return updateRun(turns, e.run_id, (r) => updateTool(r, e.call_id, (b) => ({ ...b, status: "awaiting" })));
+      return updateRun(turns, e.run_id, (r) => updateTool(r, e.call_id, (b) => ({ ...b, status: "awaiting", preview: e.preview })));
+    case "context_compacted": {
+      // The divider goes before the run that triggered it.
+      const i = turns.findIndex((t) => t.kind === "run" && t.run.runId === e.run_id);
+      const divider: Turn = { kind: "compacted", id: `${e.run_id}-c${turns.length}`, summarized: e.summarized_messages, before: e.tokens_before, after: e.tokens_after, summary: e.summary };
+      if (i < 0) return [...turns, divider];
+      return [...turns.slice(0, i), divider, ...turns.slice(i)];
+    }
     case "tool_result":
       return updateRun(turns, e.run_id, (r) => {
         const exists = r.blocks.some((b) => b.kind === "tool" && b.callId === e.call_id);
-        const done = { status: (e.ok ? "ok" : "error") as ToolStatus, summary: e.summary, output: e.output, truncated: e.truncated, durationMs: e.duration_ms };
+        const done = {
+          status: (e.ok ? "ok" : "error") as ToolStatus,
+          summary: e.summary,
+          output: e.output,
+          truncated: e.truncated,
+          durationMs: e.duration_ms,
+          artifact: e.artifact,
+          planId: e.plan_id,
+        };
         if (!exists) {
           // Calls rejected before they started (unknown tool, unparseable) still get a card.
-          return { ...r, blocks: [...r.blocks, { kind: "tool", callId: e.call_id, tool: e.tool || "?", args: null, risk: "read", ...done }] };
+          return { ...r, blocks: [...r.blocks, { kind: "tool", callId: e.call_id, tool: e.tool || "?", args: null, risk: null, ...done }] };
         }
         return updateTool(r, e.call_id, (b) => ({ ...b, ...done }));
       });
@@ -151,4 +225,57 @@ export function reduce(turns: Turn[], e: AgentEvent): Turn[] {
         blocks: r.blocks.map((b) => (b.kind === "tool" && (b.status === "running" || b.status === "awaiting") ? { ...b, status: "error" } : b)),
       }));
   }
+}
+
+/** Marks a tool card's plan as undone (or the undo as failed). */
+export function markUndo(turns: Turn[], planId: string, undo: { ok: boolean; message: string }): Turn[] {
+  return turns.map((t) =>
+    t.kind !== "run" ? t : { ...t, run: { ...t.run, blocks: t.run.blocks.map((b) => (b.kind === "tool" && b.planId === planId ? { ...b, undo } : b)) } },
+  );
+}
+
+const SUMMARY_RE = /^<conversation_summary>([\s\S]*?)<\/conversation_summary>\s*([\s\S]*)$/;
+const WRAP_RE = /^<tool_output\b([^>]*)>\n?([\s\S]*?)\n?<\/tool_output>$/;
+
+/** Rebuilds the conversation view from a stored session's messages. */
+export function historyToTurns(messages: ChatMessage[]): Turn[] {
+  const turns: Turn[] = [];
+  let run: RunView | null = null;
+  const flush = () => {
+    if (run) turns.push({ kind: "run", run: { ...run, status: "done" } });
+    run = null;
+  };
+  messages.forEach((m, i) => {
+    if (m.role === "system") return;
+    if (m.role === "user") {
+      flush();
+      const text = m.content ?? "";
+      const sm = SUMMARY_RE.exec(text.trim());
+      if (sm) {
+        turns.push({ kind: "compacted", id: `h${i}c`, summarized: 0, before: 0, after: 0, summary: sm[1].trim() });
+        if (sm[2].trim()) turns.push({ kind: "user", id: `h${i}`, text: sm[2].trim() });
+      } else {
+        turns.push({ kind: "user", id: `h${i}`, text });
+      }
+      return;
+    }
+    if (!run) run = { runId: `h${i}`, blocks: [], steps: [] };
+    const r: RunView = run;
+    if (m.role === "assistant") {
+      if (m.content?.trim()) r.blocks.push({ kind: "text", channel: "answer", text: m.content });
+      for (const c of m.tool_calls ?? []) r.blocks.push({ kind: "tool", callId: c.id, tool: c.name, args: c.args, risk: null, status: "ok" });
+    } else if (m.role === "tool") {
+      const w = WRAP_RE.exec((m.content ?? "").trim());
+      const ok = w ? !/ok="false"/.test(w[1]) : true;
+      const output = w ? w[2] : (m.content ?? "");
+      const b = r.blocks.find((x): x is ToolBlock => x.kind === "tool" && x.callId === m.tool_call_id);
+      if (b) {
+        b.status = ok ? "ok" : "error";
+        b.output = output;
+        b.summary = output.split("\n").find((l) => l.trim())?.slice(0, 120);
+      }
+    }
+  });
+  flush();
+  return turns;
 }

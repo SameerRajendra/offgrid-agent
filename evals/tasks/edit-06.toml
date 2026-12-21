@@ -1,0 +1,14 @@
+id = "edit-06"
+category = "edits"
+fixture = "project"
+prompt = "Add a '## License' section at the end of README.md saying the project is released under the MIT license."
+
+[[checks]]
+kind = "file_matches"
+path = "README.md"
+regex = '(?s)## License\s.*MIT'
+
+[[checks]]
+kind = "file_contains"
+path = "README.md"
+text = "# Weatherly"

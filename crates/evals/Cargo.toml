@@ -1,0 +1,22 @@
+[package]
+name = "evals"
+version.workspace = true
+edition.workspace = true
+description = "Offline eval suite: tasks with fixtures and checks, run headless against the agent."
+
+[dependencies]
+agent-core.workspace = true
+tools.workspace = true
+store.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+regex.workspace = true
+globset.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

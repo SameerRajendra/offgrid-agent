@@ -1,0 +1,8 @@
+id = "art-02"
+category = "artifact"
+fixture = "big"
+prompt = "logs/server.log is long. What does the last FATAL line in it say?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["out of memory"]

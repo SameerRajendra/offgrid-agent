@@ -1,0 +1,8 @@
+id = "read-02"
+category = "read"
+fixture = "project"
+prompt = "How many data rows (not counting the header) are in data/sales.csv?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["12"]

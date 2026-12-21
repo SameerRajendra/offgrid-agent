@@ -1,0 +1,24 @@
+id = "org-02"
+category = "organize"
+fixture = "photos"
+prompt = "Rename every file in photos/ to lowercase with spaces replaced by dashes (for example 'Beach Day.JPG' becomes 'beach-day.jpg')."
+
+[[checks]]
+kind = "file_exists"
+path = "photos/beach-day.jpg"
+
+[[checks]]
+kind = "file_exists"
+path = "photos/mountain-view.jpg"
+
+[[checks]]
+kind = "file_exists"
+path = "photos/city-lights-at-night.png"
+
+[[checks]]
+kind = "file_absent"
+path = "photos/Beach Day.JPG"
+
+[[checks]]
+kind = "tool_used"
+any = ["fs_organize"]

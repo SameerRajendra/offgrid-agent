@@ -1,0 +1,7 @@
+# Approval tier per MCP tool, overriding the server's own hints.
+# [server]
+# tool = "read" | "write" | "dangerous"
+# Tools not listed: readOnlyHint -> read, anything else -> dangerous.
+
+[notes]
+notes_add = "write"

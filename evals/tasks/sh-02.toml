@@ -1,0 +1,8 @@
+id = "sh-02"
+category = "shell"
+fixture = "project"
+prompt = "Compute the sum of the amount column in data/sales.csv."
+
+[[checks]]
+kind = "answer_contains"
+any = ["13605", "13,605"]

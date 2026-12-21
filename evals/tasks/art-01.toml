@@ -1,0 +1,8 @@
+id = "art-01"
+category = "artifact"
+fixture = "big"
+prompt = "In data/big_readings.csv, what is the temperature for the reading with id 2001?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["47.3"]

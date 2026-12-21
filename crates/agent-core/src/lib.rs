@@ -5,6 +5,7 @@
 pub mod agent_loop;
 pub mod approver;
 pub mod config;
+pub mod context;
 pub mod events;
 pub mod prompt;
 pub mod trace;
@@ -20,13 +21,25 @@ pub use approver::{ApprovalRequest, Approver, AutoApprove, ChannelApprover, Deci
 pub use config::AgentConfig;
 pub use events::{AgentEvent, RunStatus, StepMetrics};
 pub use prompt::PromptBuilder;
+pub use store::{SessionRow, Store};
 pub use trace::{TraceRecord, TraceWriter};
 
 /// Wires an `Agent` from config: LM Studio / llama-server backend, built-in
-/// tools, allowed roots, system prompt and trace writer.
-pub fn build_agent(cfg: &AgentConfig, approver: Arc<dyn Approver>, profile: Option<&str>) -> Result<Agent> {
+/// tools plus `extra` (MCP tools from `AgentConfig::connect_mcp`), allowed roots,
+/// system prompt, trace writer and (optionally) the store. Agents for several
+/// profiles should share one `Store` and one MCP hub.
+pub fn build_agent(
+    cfg: &AgentConfig,
+    approver: Arc<dyn Approver>,
+    profile: Option<&str>,
+    store: Option<Arc<Store>>,
+    extra: &[Arc<dyn tools::Tool>],
+) -> Result<Agent> {
     let backend: Arc<dyn Backend> = Arc::new(LlamaServerBackend::new(cfg.llama_server()));
-    let tools = ToolRegistry::with_builtins();
+    let mut tools = ToolRegistry::with_builtins();
+    for t in extra {
+        tools.register(t.clone());
+    }
     let roots = AllowedRoots::new(&cfg.workspace.path, &cfg.workspace.extra_roots, &cfg.sandbox.mount)
         .with_context(|| format!("workspace {} must exist", cfg.workspace.path.display()))?;
     let template = std::fs::read_to_string(&cfg.agent.system_prompt).with_context(|| format!("reading {}", cfg.agent.system_prompt.display()))?;
@@ -43,6 +56,7 @@ pub fn build_agent(cfg: &AgentConfig, approver: Arc<dyn Approver>, profile: Opti
         prompt: Arc::new(prompt),
         approver,
         trace: Some(Arc::new(trace)),
+        store,
         roots: Arc::new(roots),
         sandbox: cfg.sandbox.clone(),
         settings: LoopSettings {
@@ -50,6 +64,7 @@ pub fn build_agent(cfg: &AgentConfig, approver: Arc<dyn Approver>, profile: Opti
             max_tool_output_chars: cfg.agent.max_tool_output_chars,
             auto_approve_writes: cfg.agent.auto_approve_writes,
             profile: cfg.profile(profile)?,
+            context: context::ContextSettings { context_tokens: cfg.backend.context_tokens, compact_ratio: cfg.agent.compact_ratio, ..Default::default() },
         },
     })
 }

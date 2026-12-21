@@ -1,0 +1,6 @@
+{
+  "name": "weatherly",
+  "port": 8080,
+  "log_level": "info",
+  "retention_days": 30
+}

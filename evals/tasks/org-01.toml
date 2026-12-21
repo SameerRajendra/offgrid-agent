@@ -1,0 +1,40 @@
+id = "org-01"
+category = "organize"
+fixture = "downloads"
+prompt = "Sort downloads/: put the pdf and docx files in downloads/documents, images in downloads/images and zip files in downloads/archives. Leave notes.txt where it is."
+
+[[checks]]
+kind = "file_exists"
+path = "downloads/documents/invoice-march.pdf"
+
+[[checks]]
+kind = "file_exists"
+path = "downloads/documents/contract.docx"
+
+[[checks]]
+kind = "file_exists"
+path = "downloads/images/holiday.jpg"
+
+[[checks]]
+kind = "file_exists"
+path = "downloads/images/screenshot.png"
+
+[[checks]]
+kind = "file_exists"
+path = "downloads/archives/backup.zip"
+
+[[checks]]
+kind = "file_exists"
+path = "downloads/archives/photos-2025.zip"
+
+[[checks]]
+kind = "file_exists"
+path = "downloads/notes.txt"
+
+[[checks]]
+kind = "file_absent"
+path = "downloads/holiday.jpg"
+
+[[checks]]
+kind = "tool_used"
+any = ["fs_organize"]

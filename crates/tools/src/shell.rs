@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use crate::{RiskTier, Tool, ToolCtx, ToolResult, parse_args, schema_of};
+use crate::{Preview, RiskTier, Tool, ToolCtx, ToolResult, parse_args, schema_of};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -24,6 +24,9 @@ pub struct SandboxConfig {
     pub max_timeout_secs: u64,
     /// Cap per stream (stdout, stderr) kept from a command.
     pub max_output_bytes: usize,
+    /// When false (the default), commands run in their own network namespace
+    /// with no interfaces up, so they cannot reach the network.
+    pub network: bool,
 }
 
 impl Default for SandboxConfig {
@@ -35,6 +38,7 @@ impl Default for SandboxConfig {
             default_timeout_secs: 30,
             max_timeout_secs: 300,
             max_output_bytes: 64 * 1024,
+            network: false,
         }
     }
 }
@@ -118,19 +122,73 @@ fn section(name: &str, (bytes, total): &(Vec<u8>, usize)) -> String {
     s
 }
 
+/// Runs `argv` in the sandbox under `timeout`, without network unless allowed,
+/// and formats the result for the model. `label` is the first line of the output.
+pub async fn run_in_sandbox(sb: &SandboxConfig, label: &str, argv: &[&str], secs: u64, cancel: &tokio_util::sync::CancellationToken) -> ToolResult {
+    let secs_s = secs.to_string();
+    // `timeout` inside the distro kills the command's process group; the
+    // outer timer and kill_on_drop are the backstop on the Windows side.
+    let mut full: Vec<&str> = vec!["timeout", "-k", "2", &secs_s];
+    if !sb.network {
+        full.extend(["unshare", "--net", "--map-current-user"]);
+    }
+    full.extend_from_slice(argv);
+    let mut cmd = sb.command(&full);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ToolResult::err(format!("cannot start {}: {e}", sb.wsl_exe)),
+    };
+    let out_task = tokio::spawn(read_capped(child.stdout.take().unwrap(), sb.max_output_bytes));
+    let err_task = tokio::spawn(read_capped(child.stderr.take().unwrap(), sb.max_output_bytes));
+
+    let outcome = tokio::select! {
+        s = child.wait() => match s {
+            Ok(st) => Outcome::Exited(st.code()),
+            Err(e) => Outcome::Failed(e.to_string()),
+        },
+        _ = tokio::time::sleep(Duration::from_secs(secs + 5)) => {
+            let _ = child.kill().await;
+            Outcome::TimedOut
+        }
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            Outcome::Cancelled
+        }
+    };
+    let grace = Duration::from_secs(3);
+    let stdout = tokio::time::timeout(grace, out_task).await.ok().and_then(Result::ok).unwrap_or_default();
+    let stderr = tokio::time::timeout(grace, err_task).await.ok().and_then(Result::ok).unwrap_or_default();
+
+    let (ok, status_line, summary) = match outcome {
+        Outcome::Exited(Some(124)) | Outcome::TimedOut => (false, format!("timed out after {secs}s"), format!("timed out after {secs}s")),
+        Outcome::Exited(Some(0)) => (true, "exit code: 0".into(), "exit 0".into()),
+        Outcome::Exited(Some(c)) => (false, format!("exit code: {c}"), format!("exit {c}")),
+        Outcome::Exited(None) => (false, "killed by signal".into(), "killed".into()),
+        Outcome::Cancelled => (false, "cancelled by user".into(), "cancelled".into()),
+        Outcome::Failed(e) => return ToolResult::err(format!("sandbox failed: {e}")),
+    };
+    let lines = String::from_utf8_lossy(&stdout.0).lines().count();
+    let content = format!("{label}\n{status_line}\n{}{}", section("stdout", &stdout), section("stderr", &stderr));
+    ToolResult { ok, content, summary: format!("{summary} · {lines} lines of output"), plan_id: None }
+}
+
 #[async_trait]
 impl Tool for Shell {
     fn name(&self) -> &'static str {
         "shell"
     }
     fn description(&self) -> &'static str {
-        "Run a bash command in an isolated Linux sandbox. Only the workspace is visible, at /workspace (the current directory). Needs user approval."
+        "Run a bash command in an isolated Linux sandbox with no network. Only the workspace is visible, at /workspace (the current directory). Needs user approval."
     }
     fn parameters(&self) -> Value {
         schema_of::<ShellArgs>()
     }
     fn risk(&self) -> RiskTier {
         RiskTier::Dangerous
+    }
+    async fn preview(&self, args: &Value, _ctx: &ToolCtx) -> Option<Preview> {
+        let cmd = args.get("command")?.as_str()?;
+        Some(Preview::Command { language: "bash".into(), text: cmd.to_string() })
     }
     async fn execute(&self, args: Value, ctx: &ToolCtx) -> ToolResult {
         let a: ShellArgs = match parse_args(self.name(), args) {
@@ -142,46 +200,7 @@ impl Tool for Shell {
         }
         let sb = &ctx.sandbox;
         let secs = a.timeout_secs.unwrap_or(sb.default_timeout_secs).clamp(1, sb.max_timeout_secs);
-        let secs_s = secs.to_string();
-        // `timeout` inside the distro kills the command's process group; the
-        // outer timer and kill_on_drop are the backstop on the Windows side.
-        let mut cmd = sb.command(&["timeout", "-k", "2", &secs_s, "bash", "-lc", &a.command]);
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => return ToolResult::err(format!("cannot start {}: {e}", sb.wsl_exe)),
-        };
-        let out_task = tokio::spawn(read_capped(child.stdout.take().unwrap(), sb.max_output_bytes));
-        let err_task = tokio::spawn(read_capped(child.stderr.take().unwrap(), sb.max_output_bytes));
-
-        let outcome = tokio::select! {
-            s = child.wait() => match s {
-                Ok(st) => Outcome::Exited(st.code()),
-                Err(e) => Outcome::Failed(e.to_string()),
-            },
-            _ = tokio::time::sleep(Duration::from_secs(secs + 5)) => {
-                let _ = child.kill().await;
-                Outcome::TimedOut
-            }
-            _ = ctx.cancel.cancelled() => {
-                let _ = child.kill().await;
-                Outcome::Cancelled
-            }
-        };
-        let grace = Duration::from_secs(3);
-        let stdout = tokio::time::timeout(grace, out_task).await.ok().and_then(Result::ok).unwrap_or_default();
-        let stderr = tokio::time::timeout(grace, err_task).await.ok().and_then(Result::ok).unwrap_or_default();
-
-        let (ok, status_line, summary) = match outcome {
-            Outcome::Exited(Some(124)) | Outcome::TimedOut => (false, format!("timed out after {secs}s"), format!("timed out after {secs}s")),
-            Outcome::Exited(Some(0)) => (true, "exit code: 0".into(), "exit 0".into()),
-            Outcome::Exited(Some(c)) => (false, format!("exit code: {c}"), format!("exit {c}")),
-            Outcome::Exited(None) => (false, "killed by signal".into(), "killed".into()),
-            Outcome::Cancelled => (false, "cancelled by user".into(), "cancelled".into()),
-            Outcome::Failed(e) => return ToolResult::err(format!("shell failed: {e}")),
-        };
-        let lines = String::from_utf8_lossy(&stdout.0).lines().count();
-        let content = format!("$ {}\n{status_line}\n{}{}", a.command, section("stdout", &stdout), section("stderr", &stderr));
-        ToolResult { ok, content, summary: format!("{summary} · {lines} lines of output") }
+        run_in_sandbox(sb, &format!("$ {}", a.command), &["bash", "-lc", &a.command], secs, &ctx.cancel).await
     }
 }
 
@@ -191,7 +210,6 @@ mod tests {
     use crate::AllowedRoots;
     use serde_json::json;
     use std::sync::Arc;
-    use tokio_util::sync::CancellationToken;
 
     async fn sandbox_ctx() -> Option<(tempfile::TempDir, ToolCtx)> {
         let sb = SandboxConfig { max_output_bytes: 1000, ..Default::default() };
@@ -201,7 +219,7 @@ mod tests {
         }
         let t = tempfile::tempdir().unwrap();
         let roots = Arc::new(AllowedRoots::new(t.path(), &[], "/workspace").unwrap());
-        Some((t, ToolCtx { roots, sandbox: sb, cancel: CancellationToken::new() }))
+        Some((t, ToolCtx::new(roots, sb)))
     }
 
     #[tokio::test]
@@ -236,5 +254,15 @@ mod tests {
         let r = Shell.execute(json!({"command":"ls /mnt/c 2>&1 || echo NO_C_DRIVE; command -v cmd.exe || echo NO_INTEROP"}), &c).await;
         assert!(r.content.contains("NO_C_DRIVE") || !r.content.contains("Windows"), "{}", r.content);
         assert!(r.content.contains("NO_INTEROP"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn no_network_and_still_the_agent_user() {
+        let Some((_t, c)) = sandbox_ctx().await else { return };
+        let r = Shell
+            .execute(json!({"command":"id -un; python3 -c 'import socket; s=socket.socket(); s.settimeout(3); s.connect((\"1.1.1.1\", 80))' 2>&1 | tail -1"}), &c)
+            .await;
+        assert!(r.content.contains("agent"), "{}", r.content);
+        assert!(r.content.contains("Network is unreachable"), "{}", r.content);
     }
 }

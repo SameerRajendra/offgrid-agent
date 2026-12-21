@@ -6,7 +6,9 @@ description = "Local AI agent desktop app"
 
 [lib]
 name = "local_agent_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop only: the binary links the rlib. ("cdylib"/"staticlib" are for mobile
+# targets, and a cdylib overflows the MinGW linker's 65535-export limit.)
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -16,6 +18,7 @@ tauri = { version = "2", features = [] }
 agent-core.workspace = true
 backends.workspace = true
 tools.workspace = true
+store.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true

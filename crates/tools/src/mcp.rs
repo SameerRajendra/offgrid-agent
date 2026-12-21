@@ -133,9 +133,41 @@ async fn connect_one(s: &McpServerConfig, tiers: Option<&HashMap<String, String>
     cmd.wrap(KillOnDrop);
     #[cfg(windows)]
     cmd.wrap(CreationFlags(0x0800_0000)); // CREATE_NO_WINDOW
-    let (transport, _stderr) = TokioChildProcess::builder(cmd).stderr(Stdio::null()).spawn().with_context(|| format!("starting {}", s.command.display()))?;
-    let client: Client = tokio::time::timeout(Duration::from_secs(20), ().serve(transport)).await.context("no handshake within 20 s")??;
-    let list = tokio::time::timeout(Duration::from_secs(20), client.list_all_tools()).await.context("tools/list timed out")??;
+    let (transport, stderr) = TokioChildProcess::builder(cmd).stderr(Stdio::piped()).spawn().with_context(|| format!("starting {}", s.command.display()))?;
+    // Drain stderr into a bounded buffer so a chatty server cannot block on the pipe,
+    // and keep the tail for diagnostics if handshake fails.
+    let stderr_tail: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+    if let Some(mut err_pipe) = stderr {
+        let buf = stderr_tail.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            const MAX_STDERR: usize = 4096;
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = err_pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut g = buf.lock().unwrap();
+                g.extend_from_slice(&chunk[..n]);
+                if g.len() > MAX_STDERR {
+                    let excess = g.len() - MAX_STDERR;
+                    g.drain(..excess);
+                }
+            }
+        });
+    }
+    let with_stderr = |ctx: &str| {
+        let tail = String::from_utf8_lossy(&stderr_tail.lock().unwrap()).trim().to_string();
+        if tail.is_empty() { ctx.to_string() } else { format!("{ctx} (stderr: {tail})") }
+    };
+    let client: Client = tokio::time::timeout(Duration::from_secs(20), ().serve(transport))
+        .await
+        .map_err(|_| anyhow::anyhow!(with_stderr("no handshake within 20 s")))?
+        .map_err(|e| anyhow::anyhow!(with_stderr(&format!("{e:#}"))))?;
+    let list = tokio::time::timeout(Duration::from_secs(20), client.list_all_tools())
+        .await
+        .map_err(|_| anyhow::anyhow!(with_stderr("tools/list timed out")))?
+        .map_err(|e| anyhow::anyhow!(with_stderr(&format!("{e:#}"))))?;
     let client = Arc::new(client);
     let mut out: Vec<Arc<dyn Tool>> = Vec::new();
     for t in list {

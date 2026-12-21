@@ -13,7 +13,8 @@ import { cn } from "@/lib/utils";
 
 function ThinkingBlock({ block, live }: { block: TextBlock; live: boolean }) {
   const [open, setOpen] = useState(false);
-  const words = block.text.trim().split(/\s+/).length;
+  const trimmed = block.text.trim();
+  const words = trimmed ? trimmed.split(/\s+/).length : 0;
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="my-1">
       <CollapsibleTrigger className="group flex items-center gap-1.5 text-xs text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200">
@@ -105,7 +106,13 @@ function ApprovalPanel({ block, onDecide }: { block: ToolBlock; onDecide: OnDeci
         </div>
       )}
       <div className="flex flex-wrap items-center justify-end gap-2">
-        <span className="mr-auto text-xs text-amber-800 dark:text-amber-300">{block.risk === "dangerous" ? "Dangerous: always asks." : "Changes files; can be undone."}</span>
+        <span className="mr-auto text-xs text-amber-800 dark:text-amber-300">
+          {block.risk === "dangerous"
+            ? block.preview?.kind === "command"
+              ? "Dangerous: always asks; changes cannot be undone."
+              : "Dangerous: always asks."
+            : "Changes files; can be undone."}
+        </span>
         {editing ? (
           <>
             <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>

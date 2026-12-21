@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::journal::{Recorder, undo_plan};
+use crate::journal::{Recorder, copy_recursive, move_entry, undo_plan};
 use crate::{AllowedRoots, Preview, RiskTier, Tool, ToolCtx, ToolResult, parse_args, schema_of};
 
 const MAX_OPS: usize = 500;
@@ -368,19 +368,6 @@ fn did_you_mean(roots: &AllowedRoots, missing: &Path) -> String {
     }
 }
 
-fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
-        std::fs::create_dir(dst)?;
-        for e in std::fs::read_dir(src)? {
-            let e = e?;
-            copy_recursive(&e.path(), &dst.join(e.file_name()))?;
-        }
-        Ok(())
-    } else {
-        std::fs::copy(src, dst).map(|_| ())
-    }
-}
-
 fn do_step(s: &Step) -> std::io::Result<()> {
     if std::fs::symlink_metadata(&s.dst).is_ok() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} appeared since the plan was checked", s.dst.display())));
@@ -388,14 +375,7 @@ fn do_step(s: &Step) -> std::io::Result<()> {
     match s.op {
         "mkdir" => std::fs::create_dir(&s.dst),
         "copy" => copy_recursive(s.src.as_ref().unwrap(), &s.dst),
-        "move" => {
-            let src = s.src.as_ref().unwrap();
-            // A rename fails across drives (another allowed root); copy then remove.
-            std::fs::rename(src, &s.dst).or_else(|_| {
-                copy_recursive(src, &s.dst)?;
-                if src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) }
-            })
-        }
+        "move" => move_entry(s.src.as_ref().unwrap(), &s.dst),
         _ => unreachable!(),
     }
 }
@@ -697,5 +677,27 @@ mod tests {
         assert!(!FsTrash.execute(json!({"paths":["."]}), &ctx).await.ok);
         assert!(!FsTrash.execute(json!({"paths":["nope.txt"]}), &ctx).await.ok);
         assert!(matches!(FsTrash.preview(&json!({"paths":["keep.txt"]}), &ctx).await, Some(Preview::Tree { .. })));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn copy_refuses_junctions() {
+        let (t, ctx, _st) = setup();
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "nope").unwrap();
+        let link = ctx.roots.workspace().join("inbox/link");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", link.to_str().unwrap(), outside.to_str().unwrap()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!("mklink /J unavailable; skipping");
+            return;
+        }
+        let r = FsOrganize.execute(json!({"ops":[{"op":"copy","from":"inbox","to":"copied"}]}), &ctx).await;
+        assert!(!r.ok && r.content.contains("junction"), "{}", r.content);
+        assert!(!ctx.roots.workspace().join("copied/link/secret.txt").exists());
     }
 }

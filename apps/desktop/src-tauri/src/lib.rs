@@ -243,7 +243,7 @@ fn cancel_run(state: State<'_, AppState>, run_id: String) -> bool {
 
 #[tauri::command]
 fn set_backend(_backend_id: String) -> Result<(), String> {
-    Err("M1 has a single backend (configs/agent.toml); switching lands with the server manager in M3".into())
+    Err("switching backends is not supported yet (configured in configs/agent.toml); planned with the server manager in M3".into())
 }
 
 #[derive(Serialize)]

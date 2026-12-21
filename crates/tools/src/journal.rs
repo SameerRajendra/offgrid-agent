@@ -40,6 +40,51 @@ impl<'a> Recorder<'a> {
     }
 }
 
+/// True for symlinks and, on Windows, NTFS reparse points (such as junctions).
+pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Copies a file or folder recursively, refusing symlinks and Windows junctions
+/// so a copy cannot pull in files from outside the allowed roots.
+pub(crate) fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if is_link(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to copy symlink or junction {}", src.display()),
+        ));
+    }
+    if meta.is_dir() {
+        std::fs::create_dir(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            copy_recursive(&e.path(), &dst.join(e.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(src, dst).map(|_| ())
+    }
+}
+
+/// Moves `src` to `dst`, falling back to copy + remove across drives.
+pub(crate) fn move_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(src, dst).or_else(|_| {
+        copy_recursive(src, dst)?;
+        if std::fs::symlink_metadata(src)?.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) }
+    })
+}
+
 /// Records a single file write (with the folders it created) as an "edit" plan.
 /// Returns the plan id. `old` is the previous content when the file existed.
 #[allow(clippy::too_many_arguments)]
@@ -60,18 +105,67 @@ pub fn write_with_journal(
     };
     let err = |e: anyhow::Error| format!("journal: {e:#}");
     let mut rec = Recorder::start(store, "edit", ids.0, ids.1, ids.2, summary).map_err(err)?;
+    let rollback = |rec: &Recorder<'_>| {
+        if let Ok(entries) = store.journal(&rec.plan_id) {
+            for e in entries.into_iter().filter(|e| e.done && e.op == "mkdir").rev() {
+                let _ = std::fs::remove_dir(Path::new(&e.dst));
+            }
+        }
+        let _ = rec.finish("rolled_back");
+    };
     for d in created_dirs.iter().rev() {
-        let seq = rec.intend("mkdir", None, d, None).map_err(err)?;
-        std::fs::create_dir(d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
-        rec.done(seq, None).map_err(err)?;
+        let seq = match rec.intend("mkdir", None, d, None) {
+            Ok(s) => s,
+            Err(e) => {
+                rollback(&rec);
+                return Err(err(e));
+            }
+        };
+        if let Err(e) = std::fs::create_dir(d) {
+            rollback(&rec);
+            return Err(format!("cannot create {}: {e}", d.display()));
+        }
+        if let Err(e) = rec.done(seq, None) {
+            let _ = std::fs::remove_dir(d);
+            rollback(&rec);
+            return Err(err(e));
+        }
     }
     let backup = match old {
-        Some(b) => Some(store.artifacts().put_bytes(b).map_err(err)?),
+        Some(b) => match store.artifacts().put_bytes(b) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                rollback(&rec);
+                return Err(err(e));
+            }
+        },
         None => None,
     };
-    let seq = rec.intend("write", None, path, backup).map_err(err)?;
-    std::fs::write(path, new).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    let after = store.artifacts().put_bytes(new).map_err(err)?;
+    let seq = match rec.intend("write", None, path, backup) {
+        Ok(s) => s,
+        Err(e) => {
+            rollback(&rec);
+            return Err(err(e));
+        }
+    };
+    if let Err(e) = std::fs::write(path, new) {
+        if let Some(prev) = old {
+            let _ = std::fs::write(path, prev);
+        }
+        rollback(&rec);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
+    let after = match store.artifacts().put_bytes(new) {
+        Ok(h) => h,
+        Err(e) => {
+            match old {
+                Some(prev) => { let _ = std::fs::write(path, prev); }
+                None => { let _ = std::fs::remove_file(path); }
+            }
+            rollback(&rec);
+            return Err(err(e));
+        }
+    };
     rec.done(seq, Some(&after)).map_err(err)?;
     rec.finish("applied").map_err(err)?;
     Ok(Some(rec.plan_id))
@@ -163,7 +257,7 @@ pub fn undo_plan(store: &Store, roots: &AllowedRoots, plan_id: &str) -> Result<S
                 if let Some(parent) = src.parent() {
                     std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
                 }
-                std::fs::rename(&dst, &src).map_err(|err| format!("moving {shown} back: {err}"))?;
+                move_entry(&dst, &src).map_err(|err| format!("moving {shown} back: {err}"))?;
                 done.push(format!("moved {shown} back to {}", roots.display(&src)));
             }
             "copy" => {

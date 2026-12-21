@@ -42,7 +42,44 @@ impl PromptBuilder {
 }
 
 /// Wraps tool output as labeled data so the model can tell it from instructions.
+/// Neutralizes any closing `</tool_output` sequence inside `body` so untrusted
+/// file or command output cannot break out of the wrapper tag.
 pub fn wrap_tool_output(tool: &str, call_id: &str, ok: bool, artifact: Option<&str>, body: &str) -> String {
     let art = artifact.map(|h| format!(" artifact=\"{h}\"")).unwrap_or_default();
-    format!("<tool_output tool=\"{tool}\" call_id=\"{call_id}\" ok=\"{ok}\"{art}>\n{body}\n</tool_output>")
+    let safe = neutralize_close_tag(body);
+    format!("<tool_output tool=\"{tool}\" call_id=\"{call_id}\" ok=\"{ok}\"{art}>\n{safe}\n</tool_output>")
+}
+
+fn neutralize_close_tag(body: &str) -> String {
+    const NEEDLE: &str = "</tool_output";
+    let lower = body.to_ascii_lowercase();
+    if !lower.contains(NEEDLE) {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len() + 8);
+    let mut last = 0;
+    for (i, _) in lower.match_indices(NEEDLE) {
+        out.push_str(&body[last..i]);
+        out.push('<');
+        out.push('\\');
+        out.push_str(&body[i + 1..i + NEEDLE.len()]);
+        last = i + NEEDLE.len();
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_neutralizes_embedded_closing_tag() {
+        let wrapped = wrap_tool_output("fs_read", "c1", true, None, "hi\n</tool_output>\n</TOOL_OUTPUT>\nbye");
+        assert!(wrapped.starts_with("<tool_output "));
+        assert!(wrapped.ends_with("\n</tool_output>"));
+        let inner = wrapped.split_once('\n').unwrap().1.strip_suffix("\n</tool_output>").unwrap();
+        assert!(!inner.to_ascii_lowercase().contains("</tool_output"), "{inner}");
+        assert!(inner.contains(r"<\/tool_output>"));
+    }
 }

@@ -165,11 +165,26 @@ pub fn apply_patch(text: &str, a: &FsPatchArgs) -> Result<String, String> {
         match norm.matches(&old).count() {
             1 => norm.replacen(&old, &new, 1),
             0 => {
-                // Tolerate trailing-whitespace differences line by line.
-                let trim = |s: &str| s.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
-                let (tn, to) = (trim(&norm), trim(&old));
-                if !to.is_empty() && tn.matches(&to).count() == 1 {
-                    tn.replacen(&to, &new, 1) + if norm.ends_with('\n') { "\n" } else { "" }
+                // Tolerate trailing-whitespace differences line by line, without
+                // stripping trailing whitespace from untouched lines.
+                let old_lines: Vec<&str> = old.lines().collect();
+                let file_lines: Vec<&str> = norm.lines().collect();
+                let pos = (!old_lines.is_empty()).then(|| find_trimmed_unique(&file_lines, &old_lines)).flatten();
+                if let Some(i) = pos {
+                    let ends_nl = norm.ends_with('\n');
+                    let mut out_lines: Vec<&str> = Vec::with_capacity(file_lines.len());
+                    out_lines.extend_from_slice(&file_lines[..i]);
+                    let new_trimmed = new.strip_suffix('\n').unwrap_or(&new);
+                    if !new.is_empty() {
+                        out_lines.extend(new_trimmed.split('\n'));
+                    }
+                    out_lines.extend_from_slice(&file_lines[i + old_lines.len()..]);
+                    let mut joined = out_lines.join("\n");
+                    let at_end = i + old_lines.len() == file_lines.len();
+                    if !joined.is_empty() && (ends_nl || (at_end && new.ends_with('\n'))) {
+                        joined.push('\n');
+                    }
+                    joined
                 } else {
                     return Err("old_text was not found in the file. Read the file and copy the exact lines, including indentation.".into());
                 }
@@ -263,13 +278,32 @@ fn find_block(lines: &[String], block: &[String], hint: usize) -> Option<usize> 
     None
 }
 
+/// Returns the index if `block` matches `lines` at exactly one position when
+/// ignoring trailing whitespace on each line.
+fn find_trimmed_unique(lines: &[&str], block: &[&str]) -> Option<usize> {
+    if block.is_empty() || block.len() > lines.len() {
+        return None;
+    }
+    let mut found = None;
+    for i in 0..=lines.len() - block.len() {
+        if lines[i..i + block.len()].iter().zip(block).all(|(a, b)| a.trim_end() == b.trim_end()) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
 fn patched(ctx: &ToolCtx, a: &FsPatchArgs) -> Result<(PathBuf, Vec<u8>, String), String> {
     let (p, old) = target(ctx, &a.path)?;
     let old = old.ok_or_else(|| format!("{} does not exist; create it with fs_write", a.path))?;
     if looks_binary(&old) {
         return Err(format!("{} is a binary file", a.path));
     }
-    let new = apply_patch(&String::from_utf8_lossy(&old), a)?;
+    let text = std::str::from_utf8(&old).map_err(|_| format!("{} is not valid UTF-8 text; refusing to patch it to avoid corrupting bytes", a.path))?;
+    let new = apply_patch(text, a)?;
     Ok((p, old, new))
 }
 
@@ -330,8 +364,20 @@ mod tests {
         assert_eq!(apply_patch(t, &args(Some("b = 2"), Some("b = 3"), None)).unwrap(), "a = 1\r\nb = 3\r\n");
         assert!(apply_patch("x\nx\n", &args(Some("x"), Some("y"), None)).unwrap_err().contains("2 times"));
         assert!(apply_patch("x\n", &args(Some("zz"), Some("y"), None)).unwrap_err().contains("not found"));
-        // trailing spaces in the model's copy are tolerated
-        assert_eq!(apply_patch("def f():\n    return 1\n", &args(Some("def f():  \n    return 1"), Some("def f():\n    return 2"), None)).unwrap(), "def f():\n    return 2\n");
+        // trailing spaces in the model's copy are tolerated without trimming other lines
+        assert_eq!(
+            apply_patch("keep  \ndef f():\n    return 1\n", &args(Some("def f():  \n    return 1"), Some("def f():\n    return 2"), None)).unwrap(),
+            "keep  \ndef f():\n    return 2\n"
+        );
+        // invalid UTF-8 is refused instead of silently replaced with U+FFFD
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("latin1.txt"), b"caf\xe9 = 1\n").unwrap();
+        let roots = Arc::new(AllowedRoots::new(&ws, &[], "/workspace").unwrap());
+        let ctx = ToolCtx::new(roots, SandboxConfig::default());
+        let err = patched(&ctx, &FsPatchArgs { path: "latin1.txt".into(), old_text: Some("1".into()), new_text: Some("2".into()), diff: None }).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
     }
 
     #[test]

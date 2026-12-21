@@ -129,7 +129,12 @@ pub async fn check(task: &Task, dir: &Path, fixture: Option<&Path>, sandbox: &to
             },
             Check::Command { run } => {
                 let r = tools::shell::run_in_sandbox(sandbox, run, &["bash", "-lc", run], 120, &CancellationToken::new()).await;
-                (!r.ok).then(|| format!("`{run}` failed: {}", tools::util::first_line(r.content.lines().nth(1).unwrap_or(""), 100)))
+                let status = r
+                    .content
+                    .lines()
+                    .find(|l| l.starts_with("exit code:") || l.starts_with("timed out") || l.starts_with("killed") || l.starts_with("cancelled"))
+                    .unwrap_or(&r.summary);
+                (!r.ok).then(|| format!("`{run}` failed: {}", tools::util::first_line(status, 100)))
             }
             Check::AnswerContains { any } => {
                 let a = answer.to_lowercase();
@@ -175,7 +180,8 @@ pub async fn run_evals(cfg: &AgentConfig, opts: &EvalOptions, progress: impl Fn(
         bail!("no tasks matched");
     }
     let profile = cfg.profile(opts.profile.as_deref())?.name;
-    let run_id = format!("ev_{}", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+    let suffix = &agent_core::agent_loop::short_id()[..4];
+    let run_id = format!("ev_{}_{suffix}", chrono::Local::now().format("%Y%m%d_%H%M%S"));
     // Eval sessions and traces stay out of the app's session list.
     let eval_data = cfg.data.dir.join("evals");
     let store = Arc::new(Store::open(&eval_data)?);
@@ -335,7 +341,7 @@ mod tests {
     fn every_task_file_parses_and_names_an_existing_fixture() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals");
         let tasks = load_tasks(&root.join("tasks"), None).unwrap();
-        assert_eq!(tasks.len(), 30, "the M2 suite has 30 tasks");
+        assert!(tasks.len() >= 30, "expected at least the 30 M2 tasks, got {}", tasks.len());
         for t in &tasks {
             if let Some(f) = &t.fixture {
                 assert!(root.join("fixtures").join(f).is_dir(), "{}: fixture {f} missing", t.id);

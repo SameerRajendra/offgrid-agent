@@ -98,8 +98,9 @@ async fn main() -> Result<()> {
             let suite = suite.unwrap_or_else(|| cfg.source.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(".")).join("evals"));
             let opts = evals::EvalOptions { tasks_dir: suite.join("tasks"), fixtures_dir: suite.join("fixtures"), filter: tasks, profile, repeat, dry_run };
             let report = evals::run_evals(&cfg, &opts, |line| {
-                let c = if line.starts_with("PASS") { GREEN } else { RED };
-                println!("{c}{}{RESET}{}", &line[..4], &line[4..]);
+                let (head, rest) = line.split_once(' ').unwrap_or((line, ""));
+                let c = if head == "PASS" { GREEN } else { RED };
+                println!("{c}{head}{RESET} {rest}");
             })
             .await?;
             let passed = report.results.iter().filter(|r| r.passed).count();
@@ -117,10 +118,15 @@ async fn main() -> Result<()> {
             let store = cfg.open_store()?;
             let roots = tools::AllowedRoots::new(&cfg.workspace.path, &cfg.workspace.extra_roots, &cfg.sandbox.mount)?;
             match tools::journal::undo_plan(&store, &roots, &plan_id) {
-                Ok(msg) => println!("{GREEN}✓{RESET} {msg}"),
-                Err(e) => println!("{RED}✗{RESET} {e}"),
+                Ok(msg) => {
+                    println!("{GREEN}✓{RESET} {msg}");
+                    Ok(())
+                }
+                Err(e) => {
+                    println!("{RED}✗{RESET} {e}");
+                    anyhow::bail!("{e}")
+                }
             }
-            Ok(())
         }
     }
 }
@@ -302,23 +308,39 @@ async fn run_once(agent: Arc<agent_core::Agent>, approver: Arc<ChannelApprover>,
                             Decision::Allow
                         } else {
                             let q = format!("  {YELLOW}Allow {tool}? [y]es / [N]o / [e]dit args {RESET}");
-                            match tokio::task::spawn_blocking(move || ask_line(&q)).await.ok().flatten().map(|a| a.trim().to_lowercase()) {
-                                Some(a) if a == "y" || a == "yes" => Decision::Allow,
-                                Some(a) if a == "e" || a == "edit" => {
-                                    let current = serde_json::to_string(&args).unwrap_or_default();
-                                    let q = format!("  current: {current}\n  new args (JSON on one line, empty keeps them): ");
-                                    match tokio::task::spawn_blocking(move || ask_line(&q)).await.ok().flatten() {
-                                        Some(l) if !l.trim().is_empty() => match serde_json::from_str(&l) {
-                                            Ok(v) => Decision::EditArgs { args: v },
-                                            Err(e) => {
-                                                println!("  {RED}not JSON ({e}); denied{RESET}");
-                                                Decision::Deny { reason: Some("the user's edit was not valid JSON".into()) }
-                                            }
-                                        },
-                                        _ => Decision::Allow,
-                                    }
+                            let answer = tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {
+                                    println!("\n{YELLOW}cancelling…{RESET}");
+                                    cancel.cancel();
+                                    None
                                 }
-                                _ => Decision::Deny { reason: None },
+                                a = tokio::task::spawn_blocking(move || ask_line(&q)) => a.ok().flatten().map(|a| a.trim().to_lowercase()),
+                            };
+                            if cancel.is_cancelled() {
+                                Decision::Deny { reason: Some("cancelled by user".into()) }
+                            } else {
+                                match answer {
+                                    Some(a) if a == "y" || a == "yes" => Decision::Allow,
+                                    Some(a) if a == "e" || a == "edit" => {
+                                        let current = serde_json::to_string(&args).unwrap_or_default();
+                                        let q = format!("  current: {current}\n  new args (JSON on one line, empty keeps them): ");
+                                        match tokio::task::spawn_blocking(move || ask_line(&q)).await.ok().flatten() {
+                                            Some(l) if !l.trim().is_empty() => match serde_json::from_str::<serde_json::Value>(&l) {
+                                                Ok(v) if v.is_object() => Decision::EditArgs { args: v },
+                                                Ok(_) => {
+                                                    println!("  {RED}arguments must be a JSON object; denied{RESET}");
+                                                    Decision::Deny { reason: Some("the user's edit was not a JSON object".into()) }
+                                                }
+                                                Err(e) => {
+                                                    println!("  {RED}not JSON ({e}); denied{RESET}");
+                                                    Decision::Deny { reason: Some("the user's edit was not valid JSON".into()) }
+                                                }
+                                            },
+                                            _ => Decision::Allow,
+                                        }
+                                    }
+                                    _ => Decision::Deny { reason: None },
+                                }
                             }
                         };
                         approver.resolve(&call_id, decision);

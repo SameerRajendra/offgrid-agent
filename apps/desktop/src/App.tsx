@@ -130,7 +130,8 @@ export default function App() {
     setError(null);
     setTurns((t) => [...t, { kind: "user", id: crypto.randomUUID(), text }]);
     try {
-      const runId = await api.sendMessage(session.session_id, text, thinking ? "think" : "fast");
+      const profile = thinking && hasThinkProfile ? "think" : (status?.default_profile ?? session.profile);
+      const runId = await api.sendMessage(session.session_id, text, profile);
       if (!finished.current.has(runId)) setActiveRun(runId);
     } catch (e) {
       setError(String(e));

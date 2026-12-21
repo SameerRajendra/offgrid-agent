@@ -85,8 +85,12 @@ impl ContentSplitter {
                     (Mode::Answer, TAG_TOOL_OPEN) => self.mode = Mode::ToolRaw,
                     (Mode::Think, TAG_THINK_CLOSE) => self.mode = Mode::Answer,
                     (Mode::ToolRaw, TAG_TOOL_CLOSE) => {
-                        out.push(Piece::RawToolCall(std::mem::take(&mut self.raw)));
-                        self.mode = Mode::Answer;
+                        if inside_json_string(&self.raw) {
+                            self.raw.push_str(tag);
+                        } else {
+                            out.push(Piece::RawToolCall(std::mem::take(&mut self.raw)));
+                            self.mode = Mode::Answer;
+                        }
                     }
                     // A stray `</think>` in answer mode (template opened the block): drop it.
                     _ => {}
@@ -113,6 +117,31 @@ impl ContentSplitter {
         self.mode = Mode::Answer;
         out
     }
+}
+
+/// True when `raw` looks like a JSON object whose quotes are currently inside
+/// a string literal (so a `</tool_call>` appearing there is data, not a closing tag).
+fn inside_json_string(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in trimmed.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+        }
+    }
+    in_str
 }
 
 fn push_text(out: &mut Vec<Piece>, ch: Channel, text: &str) {
@@ -248,6 +277,11 @@ impl StreamNormalizer {
     /// True once any model output (text, thinking or a tool-call fragment) arrived.
     pub fn saw_output(&self) -> bool {
         self.saw_output
+    }
+
+    /// True once the server sent a `finish_reason`.
+    pub fn saw_finish_reason(&self) -> bool {
+        self.finish_reason.is_some()
     }
 
     fn pieces_to_events(&mut self, pieces: Vec<Piece>, out: &mut Vec<BackendEvent>) {
@@ -452,6 +486,14 @@ mod tests {
         assert_eq!(c.name, "fs_list");
         assert_eq!(c.args, json!({"path":"."}));
         assert!(c.id.starts_with("call_raw_"));
+    }
+
+    #[test]
+    fn raw_json_tool_call_with_embedded_close_tag() {
+        let (ev, _) = run(&[content(r#"<tool_call>{"name":"fs_write","arguments":{"path":"a.md","content":"example </tool_call> end"}}</tool_call>"#)]);
+        let BackendEvent::ToolCall(c) = ev.last().unwrap() else { panic!() };
+        assert_eq!(c.name, "fs_write");
+        assert_eq!(c.args["content"], "example </tool_call> end");
     }
 
     #[test]

@@ -154,12 +154,26 @@ impl Backend for LlamaServerBackend {
 
         // A task drives the HTTP stream; dropping the returned stream closes the
         // channel, the task exits, and the connection is closed (server stops generating).
+        const CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
         let (tx, mut rx) = mpsc::channel::<Result<BackendEvent, BackendError>>(256);
         tokio::spawn(async move {
             let mut sse = resp.bytes_stream().eventsource();
             let mut norm = StreamNormalizer::new();
             let mut ttft: Option<Instant> = None;
-            while let Some(item) = sse.next().await {
+            let mut saw_done = false;
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    r = tokio::time::timeout(CHUNK_TIMEOUT, sse.next()) => match r {
+                        Ok(Some(item)) => item,
+                        Ok(None) => break,
+                        Err(_) => {
+                            let _ = tx.send(Err(BackendError::Stream(format!("no data from server for {} s", CHUNK_TIMEOUT.as_secs())))).await;
+                            return;
+                        }
+                    },
+                };
                 let ev = match item {
                     Ok(ev) => ev,
                     Err(e) => {
@@ -172,6 +186,7 @@ impl Backend for LlamaServerBackend {
                     continue;
                 }
                 if data == "[DONE]" {
+                    saw_done = true;
                     break;
                 }
                 let chunk: Value = match serde_json::from_str(data) {
@@ -197,6 +212,10 @@ impl Backend for LlamaServerBackend {
                         return;
                     }
                 }
+            }
+            if !saw_done && !norm.saw_finish_reason() {
+                let _ = tx.send(Err(BackendError::Stream("stream ended unexpectedly before [DONE]".into()))).await;
+                return;
             }
             let end = Instant::now();
             let (events, info) = norm.finish();

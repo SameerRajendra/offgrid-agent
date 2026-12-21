@@ -449,6 +449,165 @@ impl Tool for FsSearch {
     }
 }
 
+// ---------------------------------------------------------------- fs_duplicates
+
+const MAX_DUPE_FILES: usize = 50_000;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FsDuplicatesArgs {
+    /// Folder to scan: relative to the workspace (default ".") or a full path inside an allowed folder (e.g. Downloads).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Maximum folder depth to scan (default: all subfolders, up to 16). Use 1 for just this folder.
+    #[serde(default)]
+    pub depth: Option<u32>,
+    /// Ignore files smaller than this many bytes (default 1, skips empty files).
+    #[serde(default)]
+    pub min_size_bytes: Option<u64>,
+    /// Include hidden files and folders such as .evals or .git (default false).
+    #[serde(default)]
+    pub include_hidden: Option<bool>,
+    /// Maximum duplicate groups to show (default 50, max 200).
+    #[serde(default)]
+    pub max_groups: Option<usize>,
+}
+
+pub struct FsDuplicates;
+
+#[async_trait]
+impl Tool for FsDuplicates {
+    fn name(&self) -> &'static str {
+        "fs_duplicates"
+    }
+    fn description(&self) -> &'static str {
+        "Find files with identical content (SHA-256) inside any allowed folder, including folders outside the workspace that shell/python cannot see. Skips hidden files and empty files by default. Read-only."
+    }
+    fn parameters(&self) -> Value {
+        schema_of::<FsDuplicatesArgs>()
+    }
+    fn risk(&self) -> RiskTier {
+        RiskTier::Read
+    }
+    async fn execute(&self, args: Value, ctx: &ToolCtx) -> ToolResult {
+        let a: FsDuplicatesArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let roots = ctx.roots.clone();
+        let cancel = ctx.cancel.clone();
+        blocking(move || {
+            let input = a.path.as_deref().unwrap_or(".");
+            let dir = match roots.resolve_existing(input) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e.to_string()),
+            };
+            if !dir.is_dir() {
+                return ToolResult::err(format!("not a directory: {input}"));
+            }
+            let depth = a.depth.unwrap_or(16).clamp(1, 32) as usize;
+            let min_size = a.min_size_bytes.unwrap_or(1);
+            let max_groups = a.max_groups.unwrap_or(50).clamp(1, 200);
+            let walker = WalkBuilder::new(&dir)
+                .max_depth(Some(depth))
+                .hidden(!a.include_hidden.unwrap_or(false))
+                .require_git(false)
+                .sort_by_file_path(|x, y| x.cmp(y))
+                .build();
+
+            let mut by_size: std::collections::HashMap<u64, Vec<PathBuf>> = std::collections::HashMap::new();
+            let mut scanned = 0usize;
+            let mut capped = false;
+            for entry in walker.flatten() {
+                if cancel.is_cancelled() {
+                    return ToolResult::err("cancelled by user");
+                }
+                if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_file()) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                let size = meta.len();
+                if size < min_size {
+                    continue;
+                }
+                if scanned >= MAX_DUPE_FILES {
+                    capped = true;
+                    break;
+                }
+                scanned += 1;
+                by_size.entry(size).or_default().push(entry.into_path());
+            }
+
+            let mut hashed = 0usize;
+            let mut skipped = 0usize;
+            let mut groups: Vec<(u64, Vec<String>)> = Vec::new();
+            for (size, paths) in by_size {
+                if paths.len() < 2 {
+                    continue;
+                }
+                let mut by_hash: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+                for p in paths {
+                    if cancel.is_cancelled() {
+                        return ToolResult::err("cancelled by user");
+                    }
+                    hashed += 1;
+                    match crate::journal::fingerprint_tag(&p) {
+                        Ok(h) => by_hash.entry(h).or_default().push(roots.display(&p)),
+                        Err(_) => skipped += 1,
+                    }
+                }
+                for (_, mut list) in by_hash {
+                    if list.len() > 1 {
+                        list.sort();
+                        groups.push((size, list));
+                    }
+                }
+            }
+
+            // Biggest reclaimable space first.
+            groups.sort_by(|a, b| {
+                let wa = (a.1.len() as u64 - 1) * a.0;
+                let wb = (b.1.len() as u64 - 1) * b.0;
+                wb.cmp(&wa).then_with(|| a.1[0].cmp(&b.1[0]))
+            });
+
+            let total_groups = groups.len();
+            let extra_files: usize = groups.iter().map(|(_, p)| p.len() - 1).sum();
+            let wasted_bytes: u64 = groups.iter().map(|(sz, p)| (p.len() as u64 - 1) * *sz).sum();
+            let shown_dir = roots.display(&dir);
+            let mut header = format!(
+                "[{shown_dir}: {extra_files} duplicate copies in {total_groups} groups, {} reclaimable (scanned {scanned} files, hashed {hashed}",
+                human_size(wasted_bytes)
+            );
+            if skipped > 0 {
+                header.push_str(&format!(", skipped {skipped} unreadable/linked"));
+            }
+            if capped {
+                header.push_str(&format!(", stopped at {MAX_DUPE_FILES} files"));
+            }
+            header.push(')');
+            header.push(']');
+
+            let summary = format!("{extra_files} duplicates in {total_groups} groups ({} reclaimable)", human_size(wasted_bytes));
+            if groups.is_empty() {
+                return ToolResult::ok(format!("{header}\nNo duplicate files found."), summary);
+            }
+            let mut out = vec![header];
+            for (i, (size, paths)) in groups.iter().take(max_groups).enumerate() {
+                let wasted = (paths.len() as u64 - 1) * *size;
+                out.push(format!("\n{}. {} copies × {} ({} extra):", i + 1, paths.len(), human_size(*size), human_size(wasted)));
+                for p in paths {
+                    out.push(format!("   - {p}"));
+                }
+            }
+            if total_groups > max_groups {
+                out.push(format!("\n… {} more groups not shown (raise max_groups to see them)", total_groups - max_groups));
+            }
+            ToolResult::ok(out.join("\n"), summary)
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,5 +673,23 @@ mod tests {
         assert!(r.content.contains("docs/guide.md:1:"));
         let r = FsSearch.execute(json!({"pattern":"guide"}), &c).await;
         assert!(r.content.contains("docs/guide.md") && !r.content.contains("README"));
+    }
+
+    #[tokio::test]
+    async fn duplicates_groups_by_sha256_and_skips_hidden_and_empty() {
+        let (t, c) = ctx();
+        let ws = t.path().join("ws");
+        std::fs::write(ws.join("copy1.txt"), "same content").unwrap();
+        std::fs::write(ws.join("docs/copy2.txt"), "same content").unwrap();
+        std::fs::write(ws.join("unique.txt"), "same length!").unwrap();
+        std::fs::write(ws.join("empty1.txt"), "").unwrap();
+        std::fs::write(ws.join("empty2.txt"), "").unwrap();
+        std::fs::create_dir_all(ws.join(".evals")).unwrap();
+        std::fs::write(ws.join(".evals/copy3.txt"), "same content").unwrap();
+        let r = FsDuplicates.execute(json!({}), &c).await;
+        assert!(r.ok, "{}", r.content);
+        assert!(r.content.contains("1 duplicate copies in 1 groups"), "{}", r.content);
+        assert!(r.content.contains("copy1.txt") && r.content.contains("docs/copy2.txt"), "{}", r.content);
+        assert!(!r.content.contains("unique.txt") && !r.content.contains("empty1.txt") && !r.content.contains(".evals"), "{}", r.content);
     }
 }

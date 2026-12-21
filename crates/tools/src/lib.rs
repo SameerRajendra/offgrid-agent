@@ -144,6 +144,7 @@ impl ToolRegistry {
     pub fn with_builtins() -> Self {
         let mut r = Self::new();
         r.register(Arc::new(artifact::ArtifactRead));
+        r.register(Arc::new(fs::FsDuplicates));
         r.register(Arc::new(fs::FsList));
         r.register(Arc::new(fs::FsRead));
         r.register(Arc::new(fs::FsSearch));
@@ -190,7 +191,7 @@ mod tests {
     fn registry_order_is_stable_and_schemas_are_objects() {
         let r = ToolRegistry::with_builtins();
         let names: Vec<_> = r.iter().map(|t| t.name()).collect();
-        assert_eq!(names, ["artifact_read", "fs_list", "fs_organize", "fs_patch", "fs_read", "fs_search", "fs_stat", "fs_trash", "fs_write", "python", "shell"]);
+        assert_eq!(names, ["artifact_read", "fs_duplicates", "fs_list", "fs_organize", "fs_patch", "fs_read", "fs_search", "fs_stat", "fs_trash", "fs_write", "python", "shell"]);
         for t in r.iter() {
             let p = t.parameters();
             assert_eq!(p["type"], "object", "{} schema: {p}", t.name());

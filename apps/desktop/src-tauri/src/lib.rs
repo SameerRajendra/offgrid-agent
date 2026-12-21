@@ -290,14 +290,40 @@ fn add_allowed_root(app: AppHandle, state: State<'_, AppState>, path: String) ->
 }
 
 #[tauri::command]
-fn remove_allowed_root(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<Vec<AllowedRootEntry>, String> {
-    let core = state.core()?;
+async fn remove_allowed_root(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<Vec<AllowedRootEntry>, String> {
+    let core = state.core()?.clone();
     let key = dunce::canonicalize(path.trim()).map(|p| p.display().to_string()).unwrap_or_else(|_| path.trim().to_string());
+    let had_mount = core
+        .store
+        .list_sandbox_mounts()
+        .map(|ms| ms.iter().any(|m| m.path == key || m.path == path.trim()))
+        .unwrap_or(false);
     let removed = core.store.remove_allowed_root(&key).map_err(|e| format!("{e:#}"))?
         || core.store.remove_allowed_root(path.trim()).map_err(|e| format!("{e:#}"))?;
     if !removed {
         return Err(format!("{key} is not a user-added folder (config roots are edited in agent.toml)"));
     }
+    if had_mount {
+        let active = core.cfg.effective_sandbox_mounts(Some(&core.store));
+        if let Err(e) = tools::shell::sync_sandbox_mounts(&core.cfg.sandbox, &active).await {
+            tracing::warn!("could not update WSL mounts after removing root: {e}");
+        }
+    }
+    core.rebuild_agents()?;
+    let _ = app.emit("status-updated", ());
+    core.cfg.allowed_root_entries(&core.store).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn set_sandbox_mount(app: AppHandle, state: State<'_, AppState>, path: String, mode: String) -> Result<Vec<AllowedRootEntry>, String> {
+    let core = state.core()?.clone();
+    let ro = match mode.as_str() {
+        "off" => None,
+        "ro" => Some(true),
+        "rw" => Some(false),
+        other => return Err(format!("invalid sandbox mount mode {other:?} (use off, ro or rw)")),
+    };
+    core.cfg.set_sandbox_mount(&core.store, &path, ro).await.map_err(|e| format!("{e:#}"))?;
     core.rebuild_agents()?;
     let _ = app.emit("status-updated", ());
     core.cfg.allowed_root_entries(&core.store).map_err(|e| format!("{e:#}"))
@@ -441,6 +467,7 @@ pub fn run() {
             list_allowed_roots,
             add_allowed_root,
             remove_allowed_root,
+            set_sandbox_mount,
             pick_folder
         ])
         .run(tauri::generate_context!())

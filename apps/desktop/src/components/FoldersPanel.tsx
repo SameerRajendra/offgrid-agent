@@ -56,6 +56,19 @@ export function FoldersPanel({
     }
   };
 
+  const setMount = async (target: string, mode: "off" | "ro" | "rw") => {
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await api.setSandboxMount(target, mode);
+      onChange(next);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="border-b border-neutral-200 bg-neutral-50 px-4 py-3 text-xs dark:border-neutral-800 dark:bg-neutral-900/60">
       <div className="mx-auto max-w-3xl space-y-2.5">
@@ -66,8 +79,8 @@ export function FoldersPanel({
               Allowed folders
             </div>
             <div className="mt-0.5 text-neutral-500">
-              Native file tools can read these folders automatically. Writes, patches and organize outside the workspace always ask for approval. Sandboxed{" "}
-              <span className="font-mono">shell</span> / <span className="font-mono">python</span> stay restricted to the workspace.
+              Native file tools read these automatically; edits outside the workspace always ask. Optionally mount selected folders into the WSL sandbox (
+              <span className="font-mono">/mounts/…</span>) so <span className="font-mono">shell</span> / <span className="font-mono">python</span> can access them (read-only is safest).
             </div>
           </div>
           <Button variant="ghost" size="icon" className="size-7 shrink-0" title="Close" onClick={onClose}>
@@ -76,33 +89,58 @@ export function FoldersPanel({
         </div>
 
         <ul className="space-y-1">
-          {roots.map((r) => (
-            <li
-              key={r.path}
-              className="flex items-center gap-2 rounded border border-neutral-200 bg-white px-2.5 py-1.5 dark:border-neutral-800 dark:bg-neutral-950"
-            >
-              <span className="min-w-0 flex-1 truncate font-mono text-neutral-800 dark:text-neutral-200" title={r.path}>
-                {r.path}
-              </span>
-              {!r.exists && <Badge variant="dangerous">missing</Badge>}
-              {r.is_workspace ? (
-                <Badge variant="read">workspace</Badge>
-              ) : r.source === "config" ? (
-                <Badge variant="neutral" title="Configured in configs/agent.toml">config</Badge>
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-6 text-neutral-400 hover:text-red-600"
-                  title="Remove folder"
-                  disabled={busy}
-                  onClick={() => remove(r.path)}
-                >
-                  <Trash2 className="size-3.5" />
-                </Button>
-              )}
-            </li>
-          ))}
+          {roots.map((r) => {
+            const mode: "off" | "ro" | "rw" = !r.sandbox_mount ? "off" : r.sandbox_readonly ? "ro" : "rw";
+            return (
+              <li
+                key={r.path}
+                className="flex flex-wrap items-center gap-2 rounded border border-neutral-200 bg-white px-2.5 py-1.5 dark:border-neutral-800 dark:bg-neutral-950"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-mono text-neutral-800 dark:text-neutral-200" title={r.path}>
+                    {r.path}
+                  </div>
+                  {r.sandbox_mount && (
+                    <div className="font-mono text-[11px] text-neutral-400">
+                      WSL: {r.sandbox_mount} ({r.is_workspace ? "read-write" : r.sandbox_readonly ? "read-only" : "read-write"})
+                    </div>
+                  )}
+                </div>
+                {!r.exists && <Badge variant="dangerous">missing</Badge>}
+                {r.is_workspace ? (
+                  <Badge variant="read">workspace</Badge>
+                ) : (
+                  <>
+                    <select
+                      className="h-6 rounded border border-neutral-300 bg-white px-1.5 text-[11px] outline-none dark:border-neutral-700 dark:bg-neutral-900"
+                      title="Expose this folder to sandboxed shell/python tools (changes restart the WSL distro)"
+                      value={mode}
+                      disabled={busy || !r.exists}
+                      onChange={(e) => setMount(r.path, e.target.value as "off" | "ro" | "rw")}
+                    >
+                      <option value="off">WSL: off</option>
+                      <option value="ro">WSL: read-only</option>
+                      <option value="rw">WSL: read-write</option>
+                    </select>
+                    {r.source === "config" ? (
+                      <Badge variant="neutral" title="Configured in configs/agent.toml">config</Badge>
+                    ) : (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-6 text-neutral-400 hover:text-red-600"
+                        title="Remove folder"
+                        disabled={busy}
+                        onClick={() => remove(r.path)}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    )}
+                  </>
+                )}
+              </li>
+            );
+          })}
         </ul>
 
         <div className="flex items-center gap-2">

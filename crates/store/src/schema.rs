@@ -130,6 +130,14 @@ const MIGRATIONS: &[&str] = &[
         added_at TEXT NOT NULL
     );
     "#,
+    // v4: selected extra allowed folders mounted into the WSL sandbox under /mounts/<name>.
+    r#"
+    CREATE TABLE sandbox_mounts (
+        path       TEXT PRIMARY KEY,
+        mount_name TEXT NOT NULL UNIQUE,
+        readonly   INTEGER NOT NULL DEFAULT 1
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

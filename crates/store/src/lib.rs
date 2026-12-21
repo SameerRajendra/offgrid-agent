@@ -23,6 +23,13 @@ pub struct Store {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SandboxMountRow {
+    pub path: String,
+    pub mount_name: String,
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionRow {
     pub id: String,
     pub title: String,
@@ -183,7 +190,36 @@ impl Store {
     }
 
     pub fn remove_allowed_root(&self, path: &str) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM allowed_roots WHERE path = ?1", [path])? > 0)
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM sandbox_mounts WHERE path = ?1", [path])?;
+        let n = tx.execute("DELETE FROM allowed_roots WHERE path = ?1", [path])?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    // ------------------------------------------------------------ sandbox mounts
+
+    pub fn list_sandbox_mounts(&self) -> Result<Vec<SandboxMountRow>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT path, mount_name, readonly FROM sandbox_mounts ORDER BY mount_name ASC")?;
+        let rows = st
+            .query_map([], |r| Ok(SandboxMountRow { path: r.get(0)?, mount_name: r.get(1)?, readonly: r.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_sandbox_mount(&self, path: &str, mount_name: &str, readonly: bool) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO sandbox_mounts (path, mount_name, readonly) VALUES (?1, ?2, ?3)
+             ON CONFLICT(path) DO UPDATE SET readonly = excluded.readonly",
+            params![path, mount_name, readonly],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_sandbox_mount(&self, path: &str) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM sandbox_mounts WHERE path = ?1", [path])? > 0)
     }
 
     // ------------------------------------------------------------ messages

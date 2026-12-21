@@ -71,6 +71,117 @@ impl SandboxConfig {
     }
 }
 
+/// An extra allowed folder mounted inside the WSL sandbox at `/mounts/<mount_name>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxMount {
+    pub host_path: String,
+    pub mount_name: String,
+    pub readonly: bool,
+}
+
+pub const SANDBOX_MOUNTS_DIR: &str = "/mounts";
+const FSTAB_MARKER: &str = "# local-agent-mount";
+
+/// True when `name` is a safe single path segment for `/mounts/<name>`.
+pub fn valid_mount_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Converts a folder path's basename into a safe lowercase slug for `/mounts/<slug>`.
+pub fn slugify_mount_name(path: &std::path::Path) -> String {
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("folder");
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for ch in base.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+            slug.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches(['-', '_']).chars().take(40).collect::<String>();
+    if valid_mount_name(&slug) { slug } else { "folder".into() }
+}
+
+/// Escapes a Windows path for `/etc/fstab` (`\`, space, tab). Rejects control chars.
+pub fn fstab_escape(path: &str) -> Result<String, String> {
+    if path.is_empty() || path.contains(['\0', '\r', '\n']) {
+        return Err(format!("invalid mount path: {path:?}"));
+    }
+    Ok(path.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011"))
+}
+
+/// Builds the root bash script that updates `/etc/fstab` managed mount lines
+/// inside `agent-sandbox`, preserving `/workspace` and all non-managed entries.
+pub fn build_fstab_script(mounts: &[SandboxMount]) -> Result<String, String> {
+    let mut s = String::from(
+        "set -eu\n\
+         UID_A=$(id -u agent); GID_A=$(id -g agent)\n\
+         mkdir -p /mounts\n\
+         find /mounts -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null || true\n\
+         grep -v ' # local-agent-mount$' /etc/fstab | grep -v ' /mounts/' > /etc/fstab.new 2>/dev/null || true\n",
+    );
+    for m in mounts {
+        if !valid_mount_name(&m.mount_name) {
+            return Err(format!("invalid mount name {:?}", m.mount_name));
+        }
+        let esc = fstab_escape(&m.host_path)?.replace('\'', "'\\''");
+        let ro = if m.readonly { ",ro" } else { "" };
+        s.push_str(&format!(
+            "mkdir -p {SANDBOX_MOUNTS_DIR}/{name}\n\
+             printf '%s\\n' '{esc} {SANDBOX_MOUNTS_DIR}/{name} drvfs metadata,uid='\"$UID_A\"',gid='\"$GID_A\"'{ro} 0 0 {FSTAB_MARKER}' >> /etc/fstab.new\n",
+            name = m.mount_name,
+        ));
+    }
+    s.push_str("mv /etc/fstab.new /etc/fstab\n");
+    Ok(s)
+}
+
+/// Rewrites the managed `/mounts/*` entries in `agent-sandbox`'s `/etc/fstab`
+/// and terminates the distro so the next `shell`/`python` call remounts them.
+pub async fn sync_sandbox_mounts(sb: &SandboxConfig, mounts: &[SandboxMount]) -> Result<(), String> {
+    if !sb.is_available().await {
+        return Err(format!("WSL distro {:?} is not installed", sb.distro));
+    }
+    let script = build_fstab_script(mounts)?;
+    let mut c = Command::new(&sb.wsl_exe);
+    c.args(["-d", &sb.distro, "-u", "root", "--exec", "bash", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000);
+    let mut child = c.spawn().map_err(|e| format!("cannot start {}: {e}", sb.wsl_exe))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(script.as_bytes()).await.map_err(|e| format!("sending fstab script: {e}"))?;
+        drop(stdin);
+    }
+    let out = child.wait_with_output().await.map_err(|e| format!("updating sandbox mounts: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("failed to update /etc/fstab in {}: {err}", sb.distro));
+    }
+    // Terminate so WSL remounts /etc/fstab on the next shell/python call.
+    let mut term = Command::new(&sb.wsl_exe);
+    term.args(["--terminate", &sb.distro]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    term.creation_flags(0x0800_0000);
+    let tout = term.output().await.map_err(|e| format!("terminating {}: {e}", sb.distro))?;
+    if !tout.status.success() {
+        let err = String::from_utf8_lossy(&tout.stderr).trim().to_string();
+        tracing::warn!(distro = %sb.distro, "wsl --terminate returned non-zero: {err}");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ShellArgs {
     /// Bash command to run. The workspace is the current directory (/workspace).
@@ -264,5 +375,22 @@ mod tests {
             .await;
         assert!(r.content.contains("agent"), "{}", r.content);
         assert!(r.content.contains("Network is unreachable"), "{}", r.content);
+    }
+
+    #[test]
+    fn fstab_script_and_mount_slugs() {
+        assert_eq!(slugify_mount_name(std::path::Path::new(r"C:\Users\you\My Downloads!")), "my-downloads");
+        assert_eq!(slugify_mount_name(std::path::Path::new(r"D:\")), "folder");
+        assert!(!valid_mount_name("../escape"));
+        assert!(fstab_escape("C:\\a\nb").is_err());
+        let script = build_fstab_script(&[
+            SandboxMount { host_path: r"C:\Users\O'Brien\My Docs".into(), mount_name: "my-docs".into(), readonly: true },
+            SandboxMount { host_path: r"D:\Work".into(), mount_name: "work".into(), readonly: false },
+        ])
+        .unwrap();
+        assert!(script.contains(r"C:\134Users\134O'\''Brien\134My\040Docs /mounts/my-docs drvfs metadata,uid="), "{script}");
+        assert!(script.contains(",ro 0 0 # local-agent-mount"), "{script}");
+        assert!(script.contains(r"D:\134Work /mounts/work drvfs metadata,uid="), "{script}");
+        assert!(script.contains("mkdir -p /mounts/work"), "{script}");
     }
 }

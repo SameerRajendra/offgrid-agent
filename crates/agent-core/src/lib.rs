@@ -41,13 +41,33 @@ pub fn build_agent(
         tools.register(t.clone());
     }
     let extra_roots = cfg.effective_extra_roots(store.as_deref());
+    let sandbox_mounts = cfg.effective_sandbox_mounts(store.as_deref());
+    let mount_aliases = sandbox_mounts
+        .iter()
+        .map(|m| (format!("{}/{}", tools::shell::SANDBOX_MOUNTS_DIR, m.mount_name), std::path::PathBuf::from(&m.host_path)))
+        .collect();
     let roots = AllowedRoots::new(&cfg.workspace.path, &extra_roots, &cfg.sandbox.mount)
-        .with_context(|| format!("workspace {} must exist", cfg.workspace.path.display()))?;
+        .with_context(|| format!("workspace {} must exist", cfg.workspace.path.display()))?
+        .with_extra_mounts(mount_aliases);
     let template = std::fs::read_to_string(&cfg.agent.system_prompt).with_context(|| format!("reading {}", cfg.agent.system_prompt.display()))?;
     let roots_list = roots.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ");
+    let sandbox_mounts_list = if sandbox_mounts.is_empty() {
+        "none (only the workspace is visible in shell/python)".to_string()
+    } else {
+        sandbox_mounts
+            .iter()
+            .map(|m| format!("{}/{} ({}) <- {}", tools::shell::SANDBOX_MOUNTS_DIR, m.mount_name, if m.readonly { "read-only" } else { "read-write" }, m.host_path))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let prompt = PromptBuilder::new(
         &template,
-        &[("workspace", roots.workspace().display().to_string()), ("sandbox_mount", cfg.sandbox.mount.clone()), ("allowed_roots", roots_list)],
+        &[
+            ("workspace", roots.workspace().display().to_string()),
+            ("sandbox_mount", cfg.sandbox.mount.clone()),
+            ("allowed_roots", roots_list),
+            ("sandbox_mounts", sandbox_mounts_list),
+        ],
         &tools,
     );
     let trace = TraceWriter::new(cfg.traces_dir()).with_context(|| format!("creating {}", cfg.traces_dir().display()))?;

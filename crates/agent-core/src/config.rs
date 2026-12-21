@@ -15,6 +15,11 @@ pub struct AllowedRootEntry {
     pub source: String,
     pub is_workspace: bool,
     pub exists: bool,
+    /// Where this folder is mounted inside the WSL sandbox (e.g. `/mounts/downloads`), if enabled.
+    #[serde(default)]
+    pub sandbox_mount: Option<String>,
+    #[serde(default)]
+    pub sandbox_readonly: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -194,14 +199,31 @@ impl AgentConfig {
     /// Full list of roots for UI/CLI display, including missing entries so the
     /// user can remove them.
     pub fn allowed_root_entries(&self, store: &store::Store) -> Result<Vec<AllowedRootEntry>> {
+        let mounts = store.list_sandbox_mounts().unwrap_or_default();
+        let mount_for = |p: &Path, is_ws: bool| -> (Option<String>, bool) {
+            if is_ws {
+                return (Some(self.sandbox.mount.clone()), false);
+            }
+            let c = dunce::canonicalize(p).ok();
+            for m in &mounts {
+                let mc = dunce::canonicalize(&m.path).ok();
+                if m.path == p.display().to_string() || (c.is_some() && c == mc) {
+                    return (Some(format!("{}/{}", tools::shell::SANDBOX_MOUNTS_DIR, m.mount_name)), m.readonly);
+                }
+            }
+            (None, false)
+        };
         let mut out = Vec::new();
         let ws_canon = dunce::canonicalize(&self.workspace.path).ok();
         let mut seen: Vec<PathBuf> = Vec::new();
+        let (ws_m, ws_ro) = mount_for(&self.workspace.path, true);
         out.push(AllowedRootEntry {
             path: ws_canon.as_deref().unwrap_or(&self.workspace.path).display().to_string(),
             source: "config".into(),
             is_workspace: true,
             exists: self.workspace.path.is_dir(),
+            sandbox_mount: ws_m,
+            sandbox_readonly: ws_ro,
         });
         if let Some(c) = &ws_canon {
             seen.push(c.clone());
@@ -216,11 +238,15 @@ impl AgentConfig {
             if let Some(cc) = &c {
                 seen.push(cc.clone());
             }
+            let shown = c.as_deref().unwrap_or(p);
+            let (sm, sro) = mount_for(shown, false);
             out.push(AllowedRootEntry {
-                path: c.as_deref().unwrap_or(p).display().to_string(),
+                path: shown.display().to_string(),
                 source: "config".into(),
                 is_workspace: false,
                 exists: p.is_dir(),
+                sandbox_mount: sm,
+                sandbox_readonly: sro,
             });
         }
         for s in store.list_allowed_roots()? {
@@ -234,14 +260,82 @@ impl AgentConfig {
             if let Some(cc) = &c {
                 seen.push(cc.clone());
             }
+            let shown = c.as_deref().unwrap_or(&p);
+            let (sm, sro) = mount_for(shown, false);
             out.push(AllowedRootEntry {
-                path: c.as_deref().unwrap_or(&p).display().to_string(),
+                path: shown.display().to_string(),
                 source: "user".into(),
                 is_workspace: false,
                 exists: p.is_dir(),
+                sandbox_mount: sm,
+                sandbox_readonly: sro,
             });
         }
         Ok(out)
+    }
+
+    /// Extra allowed folders that are enabled for WSL sandbox mounting (existing dirs only).
+    pub fn effective_sandbox_mounts(&self, store: Option<&store::Store>) -> Vec<tools::shell::SandboxMount> {
+        let Some(st) = store else { return Vec::new() };
+        let allowed = self.effective_extra_roots(Some(st));
+        let Ok(rows) = st.list_sandbox_mounts() else { return Vec::new() };
+        let mut out = Vec::new();
+        for r in rows {
+            let Ok(c) = dunce::canonicalize(&r.path) else {
+                tracing::warn!(path = %r.path, "sandbox mount folder unavailable; skipping");
+                continue;
+            };
+            if allowed.contains(&c) {
+                out.push(tools::shell::SandboxMount { host_path: c.display().to_string(), mount_name: r.mount_name, readonly: r.readonly });
+            }
+        }
+        out
+    }
+
+    /// Mounts (`Some(readonly)`), updates ro/rw mode, or unmounts (`None`) an extra
+    /// allowed folder in the WSL sandbox (`agent-sandbox`).
+    pub async fn set_sandbox_mount(&self, store: &store::Store, input: &str, readonly: Option<bool>) -> Result<()> {
+        let trimmed = input.trim();
+        let canon = dunce::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+        let key = canon.display().to_string();
+        let prev = store.list_sandbox_mounts()?;
+        let prev_row = prev.iter().find(|r| r.path == key || r.path == trimmed).cloned();
+        match readonly {
+            None => {
+                if let Some(ref r) = prev_row {
+                    store.remove_sandbox_mount(&r.path)?;
+                } else {
+                    store.remove_sandbox_mount(&key)?;
+                }
+            }
+            Some(ro) => {
+                if !canon.is_dir() {
+                    bail!("folder does not exist: {key}");
+                }
+                if !self.effective_extra_roots(Some(store)).contains(&canon) {
+                    bail!("{key} must be an extra allowed folder before mounting it in the sandbox");
+                }
+                let name = match &prev_row {
+                    Some(r) => r.mount_name.clone(),
+                    None => unique_mount_name(&canon, &prev),
+                };
+                store.upsert_sandbox_mount(&key, &name, ro)?;
+            }
+        }
+        let active = self.effective_sandbox_mounts(Some(store));
+        if let Err(e) = tools::shell::sync_sandbox_mounts(&self.sandbox, &active).await {
+            // Roll back SQLite so it stays in sync with /etc/fstab.
+            match prev_row {
+                Some(r) => {
+                    let _ = store.upsert_sandbox_mount(&r.path, &r.mount_name, r.readonly);
+                }
+                None => {
+                    let _ = store.remove_sandbox_mount(&key);
+                }
+            }
+            bail!("{e}");
+        }
+        Ok(())
     }
 
     /// Validates, canonicalizes and saves a user-added allowed folder.
@@ -271,6 +365,20 @@ impl AgentConfig {
         }
         Ok(s)
     }
+}
+
+fn unique_mount_name(path: &Path, existing: &[store::SandboxMountRow]) -> String {
+    let base = tools::shell::slugify_mount_name(path);
+    if !existing.iter().any(|r| r.mount_name == base) {
+        return base;
+    }
+    for n in 2..=999 {
+        let cand = format!("{base}-{n}");
+        if !existing.iter().any(|r| r.mount_name == cand) {
+            return cand;
+        }
+    }
+    format!("m-{}", crate::agent_loop::short_id())
 }
 
 #[cfg(test)]

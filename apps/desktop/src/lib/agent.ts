@@ -115,6 +115,8 @@ export interface AllowedRootEntry {
   source: "config" | "user";
   is_workspace: boolean;
   exists: boolean;
+  sandbox_mount?: string | null;
+  sandbox_readonly?: boolean;
 }
 
 export interface Status {
@@ -147,6 +149,7 @@ export const api = {
   listAllowedRoots: () => invoke<AllowedRootEntry[]>("list_allowed_roots"),
   addAllowedRoot: (path: string) => invoke<AllowedRootEntry[]>("add_allowed_root", { path }),
   removeAllowedRoot: (path: string) => invoke<AllowedRootEntry[]>("remove_allowed_root", { path }),
+  setSandboxMount: (path: string, mode: "off" | "ro" | "rw") => invoke<AllowedRootEntry[]>("set_sandbox_mount", { path, mode }),
   pickFolder: () => invoke<string | null>("pick_folder"),
   onEvent: (cb: (e: AgentEvent) => void): Promise<UnlistenFn> => listen<AgentEvent>("agent-event", (e) => cb(e.payload)),
   onStatusUpdated: (cb: () => void): Promise<UnlistenFn> => listen("status-updated", () => cb()),

@@ -53,7 +53,7 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Manage folders the native file tools may access (shell/python stay in the workspace).
+    /// Manage folders the native file tools may access (and optional WSL mounts).
     Roots {
         #[command(subcommand)]
         action: Option<RootsCmd>,
@@ -90,6 +90,15 @@ enum RootsCmd {
     Add { path: String },
     /// Remove a previously added folder (config roots are edited in agent.toml).
     Remove { path: String },
+    /// Mount an extra allowed folder into the WSL sandbox at /mounts/<name>.
+    Mount {
+        path: String,
+        /// Mount read-write instead of read-only.
+        #[arg(long)]
+        rw: bool,
+    },
+    /// Unmount an extra folder from the WSL sandbox.
+    Unmount { path: String },
 }
 
 fn load_config(path: Option<PathBuf>) -> Result<AgentConfig> {
@@ -109,7 +118,7 @@ async fn main() -> Result<()> {
             chat(&cfg, prompt.join(" "), yes, profile, session).await
         }
         Cmd::Sessions { limit } => sessions(&cfg, limit),
-        Cmd::Roots { action } => roots_cmd(&cfg, action.unwrap_or(RootsCmd::List)),
+        Cmd::Roots { action } => roots_cmd(&cfg, action.unwrap_or(RootsCmd::List)).await,
         Cmd::Eval { tasks, profile, repeat, suite, baseline, dry_run } => {
             let suite = suite.unwrap_or_else(|| cfg.source.parent().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(".")).join("evals"));
             let opts = evals::EvalOptions { tasks_dir: suite.join("tasks"), fixtures_dir: suite.join("fixtures"), filter: tasks, profile, repeat, dry_run };
@@ -148,32 +157,55 @@ async fn main() -> Result<()> {
     }
 }
 
-fn roots_cmd(cfg: &AgentConfig, action: RootsCmd) -> Result<()> {
+async fn roots_cmd(cfg: &AgentConfig, action: RootsCmd) -> Result<()> {
     let store = cfg.open_store()?;
     match action {
         RootsCmd::List => {
             for r in cfg.allowed_root_entries(&store)? {
                 let kind = if r.is_workspace { "workspace" } else if r.source == "config" { "config" } else { "added" };
                 let missing = if r.exists { "" } else { " (missing)" };
+                let wsl = match (&r.sandbox_mount, r.sandbox_readonly) {
+                    (Some(m), true) => format!("  {DIM}[sandbox: {m} ro]{RESET}"),
+                    (Some(m), false) => format!("  {DIM}[sandbox: {m} rw]{RESET}"),
+                    (None, _) => String::new(),
+                };
                 let c = if r.exists { GREEN } else { RED };
-                println!("{c}{kind:<10}{RESET} {}{RED}{missing}{RESET}", r.path);
+                println!("{c}{kind:<10}{RESET} {}{RED}{missing}{RESET}{wsl}", r.path);
             }
             Ok(())
         }
         RootsCmd::Add { path } => {
             let canon = cfg.add_allowed_root(&store, &path)?;
-            println!("{GREEN}✓{RESET} added {canon} (reads are auto; writes outside the workspace always ask; shell/python stay in workspace)");
+            println!("{GREEN}✓{RESET} added {canon} (reads are auto; writes outside the workspace always ask; run `agent roots mount` to expose in WSL)");
             Ok(())
         }
         RootsCmd::Remove { path } => {
             let key = dunce::canonicalize(path.trim()).map(|p| p.display().to_string()).unwrap_or_else(|_| path.trim().to_string());
+            let had_mount = store.list_sandbox_mounts()?.iter().any(|m| m.path == key || m.path == path.trim());
             if store.remove_allowed_root(&key)? || store.remove_allowed_root(path.trim())? {
+                if had_mount {
+                    let active = cfg.effective_sandbox_mounts(Some(&store));
+                    if let Err(e) = tools::shell::sync_sandbox_mounts(&cfg.sandbox, &active).await {
+                        println!("{YELLOW}warning:{RESET} could not update WSL mounts: {e}");
+                    }
+                }
                 println!("{GREEN}✓{RESET} removed {key}");
                 Ok(())
             } else {
                 println!("{RED}✗{RESET} {key} is not a user-added folder (config roots are edited in agent.toml)");
                 anyhow::bail!("{key} not found in user-added folders")
             }
+        }
+        RootsCmd::Mount { path, rw } => {
+            cfg.set_sandbox_mount(&store, &path, Some(!rw)).await?;
+            let mode = if rw { "read-write" } else { "read-only" };
+            println!("{GREEN}✓{RESET} mounted in WSL sandbox ({mode})");
+            Ok(())
+        }
+        RootsCmd::Unmount { path } => {
+            cfg.set_sandbox_mount(&store, &path, None).await?;
+            println!("{GREEN}✓{RESET} unmounted from WSL sandbox");
+            Ok(())
         }
     }
 }

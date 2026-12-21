@@ -19,6 +19,8 @@ pub struct AllowedRoots {
     roots: Vec<PathBuf>,
     /// The path the sandbox sees the workspace at, e.g. `/workspace`.
     sandbox_mount: String,
+    /// Extra sandbox mount aliases, e.g. `("/mounts/downloads", "C:\\Users\\you\\Downloads")`.
+    extra_mounts: Vec<(String, PathBuf)>,
 }
 
 impl AllowedRoots {
@@ -30,7 +32,20 @@ impl AllowedRoots {
                 roots.push(c);
             }
         }
-        Ok(Self { roots, sandbox_mount: sandbox_mount.trim_end_matches('/').to_string() })
+        Ok(Self { roots, sandbox_mount: sandbox_mount.trim_end_matches('/').to_string(), extra_mounts: Vec::new() })
+    }
+
+    /// Registers `/mounts/<name>` → host-path aliases so native file tools also
+    /// accept sandbox paths the model passes back.
+    pub fn with_extra_mounts(mut self, mounts: Vec<(String, PathBuf)>) -> Self {
+        self.extra_mounts = mounts
+            .into_iter()
+            .filter_map(|(m, p)| {
+                let c = dunce::canonicalize(p).ok()?;
+                Some((m.trim_end_matches('/').to_string(), c))
+            })
+            .collect();
+        self
     }
 
     pub fn workspace(&self) -> &Path {
@@ -56,6 +71,16 @@ impl AllowedRoots {
             }
             if let Some(rest) = s.strip_prefix(&format!("{}/", self.sandbox_mount)) {
                 return Ok(ws.join(rest));
+            }
+        }
+        for (mount, target) in &self.extra_mounts {
+            if !mount.is_empty() {
+                if s == mount {
+                    return Ok(target.clone());
+                }
+                if let Some(rest) = s.strip_prefix(&format!("{mount}/")) {
+                    return Ok(target.join(rest));
+                }
             }
         }
         let p = Path::new(s);

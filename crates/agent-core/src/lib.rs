@@ -48,10 +48,21 @@ pub fn build_agent(
         .collect();
     let roots = AllowedRoots::new(&cfg.workspace.path, &extra_roots, &cfg.sandbox.mount)
         .with_context(|| format!("workspace {} must exist", cfg.workspace.path.display()))?
-        .with_extra_mounts(mount_aliases);
+        .with_extra_mounts(mount_aliases)
+        .with_allow_all(cfg.workspace.allow_all_folders);
     let template = std::fs::read_to_string(&cfg.agent.system_prompt).with_context(|| format!("reading {}", cfg.agent.system_prompt.display()))?;
-    let roots_list = roots.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ");
-    let sandbox_mounts_list = if sandbox_mounts.is_empty() {
+    let roots_list = if cfg.workspace.allow_all_folders {
+        format!("all local folders (workspace: {}; writes outside the workspace always ask for approval)", roots.workspace().display())
+    } else {
+        roots.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ")
+    };
+    let sandbox_mounts_list = if cfg.sandbox.mount_windows_drives {
+        let mut parts = vec!["all Windows drives under /mnt/<drive> (e.g. /mnt/c, /mnt/d) read-write".to_string()];
+        for m in &sandbox_mounts {
+            parts.push(format!("{}/{} ({}) <- {}", tools::shell::SANDBOX_MOUNTS_DIR, m.mount_name, if m.readonly { "read-only" } else { "read-write" }, m.host_path));
+        }
+        parts.join(", ")
+    } else if sandbox_mounts.is_empty() {
         "none (only the workspace is visible in shell/python)".to_string()
     } else {
         sandbox_mounts

@@ -6,10 +6,14 @@ import { api, type AllowedRootEntry } from "@/lib/agent";
 
 export function FoldersPanel({
   roots,
+  allowAllFolders,
+  mountWindowsDrives,
   onChange,
   onClose,
 }: {
   roots: AllowedRootEntry[];
+  allowAllFolders?: boolean;
+  mountWindowsDrives?: boolean;
   onChange: (next: AllowedRootEntry[]) => void;
   onClose: () => void;
 }) {
@@ -79,8 +83,26 @@ export function FoldersPanel({
               Allowed folders
             </div>
             <div className="mt-0.5 text-neutral-500">
-              Native file tools read these automatically; edits outside the workspace always ask. Optionally mount selected folders into the WSL sandbox (
-              <span className="font-mono">/mounts/…</span>) so <span className="font-mono">shell</span> / <span className="font-mono">python</span> can access them (read-only is safest).
+              {allowAllFolders ? (
+                <>
+                  All local folders are accessible to native file tools (<span className="font-mono">allow_all_folders = true</span> in{" "}
+                  <span className="font-mono">configs/agent.toml</span>). Reads run automatically; writes, patches, organize and trash outside the workspace
+                  always ask for approval.
+                  {mountWindowsDrives && (
+                    <>
+                      {" "}
+                      Windows drives are also mounted under <span className="font-mono">/mnt/&lt;drive&gt;</span> in WSL{" "}
+                      <span className="font-mono">shell</span> / <span className="font-mono">python</span> (interop off, approval always required).
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  Native file tools read these automatically; edits outside the workspace always ask. Optionally mount selected folders into the WSL sandbox (
+                  <span className="font-mono">/mounts/…</span>) so <span className="font-mono">shell</span> / <span className="font-mono">python</span> can
+                  access them (read-only is safest).
+                </>
+              )}
             </div>
           </div>
           <Button variant="ghost" size="icon" className="size-7 shrink-0" title="Close" onClick={onClose}>

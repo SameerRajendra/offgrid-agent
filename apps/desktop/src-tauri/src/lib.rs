@@ -375,6 +375,8 @@ struct Status {
     mcp: Vec<tools::mcp::McpServerStatus>,
     mcp_connecting: bool,
     allowed_roots: Vec<AllowedRootEntry>,
+    allow_all_folders: bool,
+    mount_windows_drives: bool,
 }
 
 #[tauri::command]
@@ -396,6 +398,8 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
                 mcp: vec![],
                 mcp_connecting: false,
                 allowed_roots: vec![],
+                allow_all_folders: false,
+                mount_windows_drives: false,
             });
         }
     };
@@ -419,6 +423,8 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
         mcp: core.mcp.lock().unwrap().clone(),
         mcp_connecting: *core.mcp_connecting.lock().unwrap(),
         allowed_roots,
+        allow_all_folders: core.cfg.workspace.allow_all_folders,
+        mount_windows_drives: core.cfg.sandbox.mount_windows_drives,
     })
 }
 
@@ -447,6 +453,10 @@ pub fn run() {
                         Err(e) => tracing::warn!("MCP connect failed: {e:#}"),
                     }
                     *core.mcp_connecting.lock().unwrap() = false;
+                    let mounts = core.cfg.effective_sandbox_mounts(Some(&core.store));
+                    if let Err(e) = tools::shell::ensure_sandbox_automount(&core.cfg.sandbox, &mounts).await {
+                        tracing::warn!("could not sync WSL automount setting: {e}");
+                    }
                     let _ = handle.emit("status-updated", ());
                 });
             }

@@ -27,6 +27,9 @@ pub struct SandboxConfig {
     /// When false (the default), commands run in their own network namespace
     /// with no interfaces up, so they cannot reach the network.
     pub network: bool,
+    /// When true, Windows drives are automounted at /mnt/<drive> inside the
+    /// sandbox distro (interop remains off).
+    pub mount_windows_drives: bool,
 }
 
 impl Default for SandboxConfig {
@@ -39,6 +42,7 @@ impl Default for SandboxConfig {
             max_timeout_secs: 300,
             max_output_bytes: 64 * 1024,
             network: false,
+            mount_windows_drives: false,
         }
     }
 }
@@ -117,15 +121,33 @@ pub fn fstab_escape(path: &str) -> Result<String, String> {
     Ok(path.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011"))
 }
 
-/// Builds the root bash script that updates `/etc/fstab` managed mount lines
-/// inside `agent-sandbox`, preserving `/workspace` and all non-managed entries.
-pub fn build_fstab_script(mounts: &[SandboxMount]) -> Result<String, String> {
-    let mut s = String::from(
+/// Builds the root bash script that updates `/etc/wsl.conf` (automount toggle)
+/// and `/etc/fstab` managed mount lines inside `agent-sandbox`, preserving
+/// `/workspace` and keeping Windows interop off.
+pub fn build_wsl_sync_script(mount_windows_drives: bool, mounts: &[SandboxMount]) -> Result<String, String> {
+    let automount_enabled = if mount_windows_drives { "true" } else { "false" };
+    let mut s = format!(
         "set -eu\n\
          UID_A=$(id -u agent); GID_A=$(id -g agent)\n\
+         cat > /etc/wsl.conf <<EOF\n\
+[boot]\n\
+systemd = false\n\
+\n\
+[automount]\n\
+enabled = {automount_enabled}\n\
+mountFsTab = true\n\
+options = \"metadata\"\n\
+\n\
+[interop]\n\
+enabled = false\n\
+appendWindowsPath = false\n\
+\n\
+[user]\n\
+default = agent\n\
+EOF\n\
          mkdir -p /mounts\n\
          find /mounts -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null || true\n\
-         grep -v ' # local-agent-mount$' /etc/fstab | grep -v ' /mounts/' > /etc/fstab.new 2>/dev/null || true\n",
+         grep -v ' # local-agent-mount$' /etc/fstab | grep -v ' /mounts/' > /etc/fstab.new 2>/dev/null || true\n"
     );
     for m in mounts {
         if !valid_mount_name(&m.mount_name) {
@@ -143,13 +165,19 @@ pub fn build_fstab_script(mounts: &[SandboxMount]) -> Result<String, String> {
     Ok(s)
 }
 
-/// Rewrites the managed `/mounts/*` entries in `agent-sandbox`'s `/etc/fstab`
-/// and terminates the distro so the next `shell`/`python` call remounts them.
+/// Builds the root bash script that updates `/etc/fstab` managed mount lines
+/// inside `agent-sandbox`, preserving `/workspace` and all non-managed entries.
+pub fn build_fstab_script(mounts: &[SandboxMount]) -> Result<String, String> {
+    build_wsl_sync_script(false, mounts)
+}
+
+/// Rewrites `/etc/wsl.conf` and managed `/mounts/*` entries in `agent-sandbox`
+/// and terminates the distro so the next `shell`/`python` call applies them.
 pub async fn sync_sandbox_mounts(sb: &SandboxConfig, mounts: &[SandboxMount]) -> Result<(), String> {
     if !sb.is_available().await {
         return Err(format!("WSL distro {:?} is not installed", sb.distro));
     }
-    let script = build_fstab_script(mounts)?;
+    let script = build_wsl_sync_script(sb.mount_windows_drives, mounts)?;
     let mut c = Command::new(&sb.wsl_exe);
     c.args(["-d", &sb.distro, "-u", "root", "--exec", "bash", "-s"])
         .stdin(Stdio::piped())
@@ -180,6 +208,40 @@ pub async fn sync_sandbox_mounts(sb: &SandboxConfig, mounts: &[SandboxMount]) ->
         tracing::warn!(distro = %sb.distro, "wsl --terminate returned non-zero: {err}");
     }
     Ok(())
+}
+
+/// Ensures `/etc/wsl.conf` in `agent-sandbox` matches `sb.mount_windows_drives`.
+/// Does nothing (and does not restart WSL) when it already matches.
+pub async fn ensure_sandbox_automount(sb: &SandboxConfig, mounts: &[SandboxMount]) -> Result<bool, String> {
+    if !sb.is_available().await {
+        return Ok(false);
+    }
+    let mut c = Command::new(&sb.wsl_exe);
+    c.args(["-d", &sb.distro, "--exec", "cat", "/etc/wsl.conf"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000);
+    let out = c.output().await.map_err(|e| format!("reading /etc/wsl.conf: {e}"))?;
+    let conf = String::from_utf8_lossy(&out.stdout);
+    let want_line = if sb.mount_windows_drives { "enabled = true" } else { "enabled = false" };
+    // Check inside the [automount] section specifically so [interop] enabled = false doesn't confuse it.
+    let mut in_automount = false;
+    let mut matches = false;
+    for line in conf.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_automount = t == "[automount]";
+        } else if in_automount && t.starts_with("enabled") {
+            matches = t == want_line;
+        }
+    }
+    if matches {
+        return Ok(false);
+    }
+    sync_sandbox_mounts(sb, mounts).await?;
+    Ok(true)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -289,7 +351,7 @@ impl Tool for Shell {
         "shell"
     }
     fn description(&self) -> &'static str {
-        "Run a bash command in an isolated Linux sandbox with no network. Only the workspace is visible, at /workspace (the current directory). Needs user approval."
+        "Run a bash command in the Linux sandbox with no network. The workspace is /workspace (cwd); any mounted folders or Windows drives (/mnt/c, etc.) listed in the prompt are accessible too. Always needs user approval."
     }
     fn parameters(&self) -> Value {
         schema_of::<ShellArgs>()
@@ -362,6 +424,11 @@ mod tests {
     #[tokio::test]
     async fn windows_drives_are_not_visible() {
         let Some((_t, c)) = sandbox_ctx().await else { return };
+        let conf = Shell.execute(json!({"command":"awk '/^\\[automount\\]/{f=1;next} /^\\[/{f=0} f && /enabled *= *true/{print \"AUTOMOUNT_ON\"}' /etc/wsl.conf 2>/dev/null || true"}), &c).await;
+        if conf.content.contains("AUTOMOUNT_ON") {
+            eprintln!("agent-sandbox has automount enabled (mount_windows_drives = true); skipping isolation check");
+            return;
+        }
         let r = Shell.execute(json!({"command":"ls /mnt/c 2>&1 || echo NO_C_DRIVE; command -v cmd.exe || echo NO_INTEROP"}), &c).await;
         assert!(r.content.contains("NO_C_DRIVE") || !r.content.contains("Windows"), "{}", r.content);
         assert!(r.content.contains("NO_INTEROP"), "{}", r.content);

@@ -133,6 +133,8 @@ export interface Status {
   mcp: McpServerStatus[];
   mcp_connecting?: boolean;
   allowed_roots?: AllowedRootEntry[];
+  allow_all_folders?: boolean;
+  mount_windows_drives?: boolean;
 }
 
 export const api = {

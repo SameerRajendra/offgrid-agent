@@ -81,6 +81,10 @@ pub struct WorkspaceConfig {
     pub path: PathBuf,
     #[serde(default)]
     pub extra_roots: Vec<PathBuf>,
+    /// When true, native file tools can read/write any local path (writes outside
+    /// the workspace are still `Dangerous` and always ask for approval).
+    #[serde(default)]
+    pub allow_all_folders: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -397,7 +401,7 @@ mod tests {
             backend: BackendConfig { id: "m".into(), base_url: "http://x".into(), model: "m".into(), send_chat_template_kwargs: false, context_tokens: 4096 },
             agent: AgentSettings { step_cap: 4, system_prompt: "s".into(), max_tool_output_chars: 1000, auto_approve_writes: false, profile: "fast".into(), compact_ratio: 0.75, mcp_config: "m".into() },
             profiles: BTreeMap::new(),
-            workspace: WorkspaceConfig { path: ws.clone(), extra_roots: vec![] },
+            workspace: WorkspaceConfig { path: ws.clone(), extra_roots: vec![], allow_all_folders: false },
             sandbox: SandboxConfig::default(),
             data: DataConfig { dir: tmp.path().join("data") },
             source: PathBuf::new(),

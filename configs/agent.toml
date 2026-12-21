@@ -34,12 +34,17 @@ max_tokens = 8192
 [workspace]
 path = '${agent_home}\workspace'
 extra_roots = []
+# Allow native file tools to read/write any local path (writes outside the
+# workspace are Dangerous and always ask for approval).
+allow_all_folders = true
 
 [sandbox]
 distro = "agent-sandbox"
 mount = "/workspace"
 # Shell and python run with no network unless this is true.
 network = false
+# Mount all Windows drives under /mnt/<drive> inside agent-sandbox (interop stays off).
+mount_windows_drives = true
 default_timeout_secs = 30
 max_timeout_secs = 300
 max_output_bytes = 65536

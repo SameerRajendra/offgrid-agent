@@ -21,6 +21,9 @@ pub struct AllowedRoots {
     sandbox_mount: String,
     /// Extra sandbox mount aliases, e.g. `("/mounts/downloads", "C:\\Users\\you\\Downloads")`.
     extra_mounts: Vec<(String, PathBuf)>,
+    /// When true, canonicalized paths anywhere on the machine are allowed.
+    /// (Writes outside the workspace are still `Dangerous` and always ask.)
+    allow_all: bool,
 }
 
 impl AllowedRoots {
@@ -32,7 +35,22 @@ impl AllowedRoots {
                 roots.push(c);
             }
         }
-        Ok(Self { roots, sandbox_mount: sandbox_mount.trim_end_matches('/').to_string(), extra_mounts: Vec::new() })
+        Ok(Self {
+            roots,
+            sandbox_mount: sandbox_mount.trim_end_matches('/').to_string(),
+            extra_mounts: Vec::new(),
+            allow_all: false,
+        })
+    }
+
+    /// Allows native file tools to resolve any existing or new canonical path.
+    pub fn with_allow_all(mut self, on: bool) -> Self {
+        self.allow_all = on;
+        self
+    }
+
+    pub fn allow_all(&self) -> bool {
+        self.allow_all
     }
 
     /// Registers `/mounts/<name>` → host-path aliases so native file tools also
@@ -83,6 +101,18 @@ impl AllowedRoots {
                 }
             }
         }
+        #[cfg(windows)]
+        if self.allow_all
+            && let Some(rest) = s.strip_prefix("/mnt/")
+            && let Some(drive) = rest.as_bytes().first().filter(|b| b.is_ascii_alphabetic())
+        {
+            let tail = &rest[1..];
+            if tail.is_empty() || tail.starts_with('/') {
+                let d = char::from(drive.to_ascii_uppercase());
+                let win = format!("{d}:\\{}", tail.trim_start_matches('/').replace('/', "\\"));
+                return Ok(PathBuf::from(win));
+            }
+        }
         let p = Path::new(s);
         if p.is_absolute() {
             return Ok(p.to_path_buf());
@@ -96,7 +126,7 @@ impl AllowedRoots {
     }
 
     fn check(&self, canonical: PathBuf, input: &str) -> Result<PathBuf, PathError> {
-        if self.roots.iter().any(|r| canonical.starts_with(r)) {
+        if self.allow_all || self.roots.iter().any(|r| canonical.starts_with(r)) {
             Ok(canonical)
         } else {
             Err(PathError::OutsideRoots(input.to_string()))
@@ -194,6 +224,20 @@ mod tests {
         let (_t, r) = setup();
         assert!(r.resolve_new("sub/new/file.txt").is_ok());
         assert!(r.resolve_new("../secret/new.txt").is_err());
+    }
+
+    #[test]
+    fn allow_all_permits_outside_and_maps_mnt_paths() {
+        let (t, r) = setup();
+        let r = r.with_allow_all(true);
+        let p = t.path().join("secret").join("key.txt");
+        assert!(r.resolve_existing(p.to_str().unwrap()).is_ok());
+        assert!(r.resolve_new(t.path().join("secret/new.txt").to_str().unwrap()).is_ok());
+        #[cfg(windows)]
+        {
+            let mapped = r.candidate("/mnt/c/Windows").unwrap();
+            assert_eq!(mapped, PathBuf::from(r"C:\Windows"));
+        }
     }
 
     #[cfg(windows)]

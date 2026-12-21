@@ -87,7 +87,15 @@ impl Vfs {
 
     /// Loads every ancestor of `p` (from its root down) so lookups are exact.
     fn load_to(&mut self, roots: &AllowedRoots, p: &Path) -> Result<(), String> {
-        let root = roots.roots().iter().find(|r| p.starts_with(r)).cloned().ok_or_else(|| format!("{} is outside the allowed folders", p.display()))?;
+        let root = match roots.roots().iter().find(|r| p.starts_with(r)).cloned() {
+            Some(r) => r,
+            None if roots.allow_all() => {
+                let r = p.ancestors().last().map(Path::to_path_buf).ok_or_else(|| format!("invalid path {}", p.display()))?;
+                self.entries.entry(r.clone()).or_insert(true);
+                r
+            }
+            None => return Err(format!("{} is outside the allowed folders", p.display())),
+        };
         let mut cur = root.clone();
         self.load_dir(&cur)?;
         if let Ok(rest) = p.parent().unwrap_or(p).strip_prefix(&root) {
@@ -300,8 +308,8 @@ pub fn plan(roots: &AllowedRoots, ops: &[OrganizeOp]) -> Result<Plan, String> {
                 if !vfs.exists(&from) {
                     return Err(format!("op {n}: {shown_from} does not exist (at this point in the plan){}", did_you_mean(roots, &from)));
                 }
-                if roots.roots().contains(&from) {
-                    return Err(format!("op {n}: cannot {op} an allowed root folder"));
+                if roots.roots().contains(&from) || from.parent().is_none() {
+                    return Err(format!("op {n}: cannot {op} a root folder"));
                 }
                 // "into an existing folder" for move and copy; rename always names the target
                 let mut dst = to.clone();
@@ -507,8 +515,8 @@ fn trash_targets(roots: &AllowedRoots, paths: &[String]) -> Result<Vec<PathBuf>,
     let mut out = Vec::new();
     for p in paths {
         let r = roots.resolve_existing(p).map_err(|e| e.to_string())?;
-        if roots.roots().contains(&r) {
-            return Err(format!("{p} is an allowed root folder; it cannot be trashed"));
+        if roots.roots().contains(&r) || r.parent().is_none() {
+            return Err(format!("{p} is a root folder; it cannot be trashed"));
         }
         out.push(r);
     }

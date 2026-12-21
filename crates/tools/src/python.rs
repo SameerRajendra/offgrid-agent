@@ -28,7 +28,7 @@ impl Tool for Python {
         "python"
     }
     fn description(&self) -> &'static str {
-        "Run Python 3 code in the isolated Linux sandbox (no network, standard library only). The workspace is the current directory. Needs user approval."
+        "Run Python 3 code in the Linux sandbox (no network, standard library only). The workspace is the current directory; any mounted folders or Windows drives (/mnt/c, etc.) listed in the prompt are accessible too. Always needs user approval."
     }
     fn parameters(&self) -> Value {
         schema_of::<PythonArgs>()

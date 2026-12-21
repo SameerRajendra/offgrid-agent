@@ -216,7 +216,9 @@ export default function App() {
             onClick={() => setFoldersOpen((v) => !v)}
           >
             <FolderOpen className="size-3.5" />
-            {(status.allowed_roots?.length ?? 1)} folder{(status.allowed_roots?.length ?? 1) === 1 ? "" : "s"}
+            {status.allow_all_folders
+              ? "All folders"
+              : `${status.allowed_roots?.length ?? 1} folder${(status.allowed_roots?.length ?? 1) === 1 ? "" : "s"}`}
           </Button>
         )}
         <Button variant="ghost" size="icon" className="size-7" title="Refresh status" onClick={refreshStatus}>
@@ -230,7 +232,13 @@ export default function App() {
         )}
       </header>
       {foldersOpen && status?.configured && (
-        <FoldersPanel roots={status.allowed_roots ?? []} onChange={updateRoots} onClose={() => setFoldersOpen(false)} />
+        <FoldersPanel
+          roots={status.allowed_roots ?? []}
+          allowAllFolders={status.allow_all_folders}
+          mountWindowsDrives={status.mount_windows_drives}
+          onChange={updateRoots}
+          onClose={() => setFoldersOpen(false)}
+        />
       )}
 
       <main className="flex-1 overflow-y-auto">

@@ -142,7 +142,7 @@ async fn main() -> Result<()> {
         Cmd::Undo { plan_id } => {
             let store = cfg.open_store()?;
             let extra = cfg.effective_extra_roots(Some(&store));
-            let roots = tools::AllowedRoots::new(&cfg.workspace.path, &extra, &cfg.sandbox.mount)?;
+            let roots = tools::AllowedRoots::new(&cfg.workspace.path, &extra, &cfg.sandbox.mount)?.with_allow_all(cfg.workspace.allow_all_folders);
             match tools::journal::undo_plan(&store, &roots, &plan_id) {
                 Ok(msg) => {
                     println!("{GREEN}✓{RESET} {msg}");
@@ -240,6 +240,12 @@ async fn health(cfg: &AgentConfig) -> Result<()> {
     println!("sandbox    {} WSL distro {:?}", if sb { format!("{GREEN}ok{RESET}") } else { format!("{RED}missing{RESET}") }, cfg.sandbox.distro);
     let ws = cfg.workspace.path.is_dir();
     println!("workspace  {} {}", if ws { format!("{GREEN}ok{RESET}") } else { format!("{RED}missing{RESET}") }, cfg.workspace.path.display());
+    if cfg.workspace.allow_all_folders {
+        println!("folders    {YELLOW}all local folders{RESET} (writes outside workspace always ask)");
+    }
+    if cfg.sandbox.mount_windows_drives {
+        println!("wsl drives {YELLOW}enabled{RESET} (/mnt/<drive> read-write; interop off)");
+    }
     println!("traces     {}", cfg.traces_dir().display());
     match cfg.open_store() {
         Ok(st) => {

@@ -96,6 +96,11 @@ pub fn message_to_wire(m: &ChatMessage) -> Value {
                         .iter()
                         .map(|c| {
                             let args = match &c.args {
+                                // Arguments that never parsed (cut off at max_tokens) are kept as
+                                // raw text. Servers parse this field to render the chat template
+                                // and answer 500 to broken JSON, so send an empty object; the
+                                // tool result that follows says what went wrong.
+                                Value::String(s) if !serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object()) => "{}".to_string(),
                                 Value::String(s) => s.clone(),
                                 other => other.to_string(),
                             };
@@ -138,7 +143,30 @@ impl Backend for LlamaServerBackend {
             .map(|a| a.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect())
             .unwrap_or_default();
         let model_available = models.iter().any(|m| m == &self.cfg.model);
-        Ok(HealthInfo { ok: true, models, model_available })
+        let loaded_context = if model_available { self.loaded_context().await } else { None };
+        Ok(HealthInfo { ok: true, models, model_available, loaded_context })
+    }
+
+    async fn loaded_context(&self) -> Option<u64> {
+        // The server root, without the OpenAI-style /v1.
+        let base = self.cfg.base_url.trim_end_matches('/');
+        let root = base.strip_suffix("/v1").unwrap_or(base);
+        let get = |url: String| async move {
+            let r = self.client.get(&url).timeout(Duration::from_secs(3)).send().await.ok()?;
+            if !r.status().is_success() {
+                return None;
+            }
+            r.json::<Value>().await.ok()
+        };
+        // LM Studio: /api/v0/models/<id> has loaded_context_length while loaded.
+        if let Some(v) = get(format!("{root}/api/v0/models/{}", self.cfg.model)).await
+            && let Some(n) = v.get("loaded_context_length").and_then(Value::as_u64)
+        {
+            return Some(n);
+        }
+        // llama-server: /props has the slot context size.
+        let v = get(format!("{root}/props")).await?;
+        v.pointer("/default_generation_settings/n_ctx").or_else(|| v.get("n_ctx")).and_then(Value::as_u64)
     }
 
     async fn chat_stream(&self, req: ChatRequest) -> Result<BoxStream<'static, Result<BackendEvent, BackendError>>, BackendError> {
@@ -258,6 +286,14 @@ impl Backend for LlamaServerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_off_arguments_are_sent_as_valid_json() {
+        let raw = r#"{"code":"import re\nx = 1"#;
+        let call = ToolCall { id: "c1".into(), name: "python".into(), args: Value::String(raw.into()), args_error: Some("EOF".into()) };
+        let v = message_to_wire(&ChatMessage::assistant(None, vec![call]));
+        assert_eq!(v["tool_calls"][0]["function"]["arguments"], "{}");
+    }
 
     #[test]
     fn wire_format_for_tool_round_trip() {

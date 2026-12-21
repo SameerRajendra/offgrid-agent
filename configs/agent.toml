@@ -1,13 +1,30 @@
 # local-agent configuration (M1). Paths may be absolute or relative to this file.
 
 [backend]
-# M1: LM Studio's OpenAI-compatible server (`lms server start`, port 1234).
-# M3 switches this to the managed llama-server.
-id = "lmstudio"
-base_url = "http://127.0.0.1:1234/v1"
+# The agent's own llama-server (see [server]). To go back to LM Studio, set
+# id = "lmstudio", base_url = "http://127.0.0.1:1234/v1" and server.enabled = false.
+id = "llama-server"
+base_url = "http://127.0.0.1:8081/v1"
 model = "qwen/qwen3.5-9b"
 # llama-server reads chat_template_kwargs.enable_thinking; LM Studio ignores unknown fields.
 send_chat_template_kwargs = true
+
+[server]
+# Started when first needed, stopped with the app. exe is unset: uses the newest
+# CUDA llama-server that comes with LM Studio. Log: <data>/logs/llama-server.log
+enabled = true
+model_path = '${models}\lmstudio-community\Qwen3.5-9B-GGUF\Qwen3.5-9B-Q4_K_M.gguf'
+lmstudio_url = "http://127.0.0.1:1234"
+args = [
+  "-ngl", "99", "-np", "1", "--jinja",
+  # Drafts from repeated text (docs/benchmarks/m3-speculative-decoding.md).
+  "--spec-type", "ngram-simple", "--spec-draft-n-max", "64",
+  # Prompt cache kept in RAM, MiB (llama-server's default is 8192).
+  "--cache-ram", "2048",
+  # Frees the GPU after 15 idle minutes; the next message loads the model again.
+  "--sleep-idle-seconds", "900",
+  "--offline", "--no-ui", "--cors-origins", "localhost",
+]
 
 [agent]
 step_cap = 12
@@ -51,3 +68,12 @@ max_output_bytes = 65536
 
 [data]
 dir = '${agent_home}\data'
+
+[mail]
+# Local copy of recent mail, synced from Thunderbird (server "thunderbird" in
+# mcp.toml) with read-only calls. Every account's Inbox, plus these folders.
+enabled = true
+folders = []
+initial_days = 30   # first sync of a folder
+window_days = 14    # later syncs re-read this window (state changes, deletions)
+sync_minutes = 10

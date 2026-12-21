@@ -17,23 +17,33 @@
  "folders": [
   {
    "name": "Inbox",
-   "path": "mailbox://sam@example.test/Inbox"
+   "path": "mailbox://sam@example.test/Inbox",
+   "type": "inbox",
+   "accountId": "account1"
   },
   {
    "name": "Sent",
-   "path": "mailbox://sam@example.test/Sent"
+   "path": "mailbox://sam@example.test/Sent",
+   "type": "sent",
+   "accountId": "account1"
   },
   {
    "name": "Drafts",
-   "path": "mailbox://sam@example.test/Drafts"
+   "path": "mailbox://sam@example.test/Drafts",
+   "type": "drafts",
+   "accountId": "account1"
   },
   {
    "name": "Trash",
-   "path": "mailbox://sam@example.test/Trash"
+   "path": "mailbox://sam@example.test/Trash",
+   "type": "trash",
+   "accountId": "account1"
   },
   {
    "name": "Archive",
-   "path": "mailbox://sam@example.test/Archive"
+   "path": "mailbox://sam@example.test/Archive",
+   "type": "archive",
+   "accountId": "account1"
   }
  ],
  "calendars": [
@@ -190,6 +200,20 @@
    "flagged": false,
    "tags": [],
    "threadId": "it-1@secure-mail.test"
+  },
+  {
+   "id": "draft-1@example.test",
+   "folderPath": "mailbox://sam@example.test/Drafts",
+   "author": "Sam Rivera <sam@example.test>",
+   "recipients": "Dana Ortiz <dana.ortiz@lumen-careers.test>",
+   "ccList": "",
+   "subject": "Interview slots",
+   "body": "Hi Dana,\n\nI'm free Tuesday at 10am, Wednesday at 2pm or Thursday at 11am for the technical interview.\n\nBest,\nSam",
+   "date": "2026-12-18T08:00:00Z",
+   "read": true,
+   "flagged": false,
+   "tags": [],
+   "threadId": "draft-1@example.test"
   },
   {
    "id": "linda-1@family.test",

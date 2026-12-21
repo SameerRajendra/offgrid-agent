@@ -119,10 +119,7 @@ pub fn transcript(msgs: &[ChatMessage], tool_chars: usize) -> String {
 }
 
 pub fn summary_block(summary: &str) -> String {
-    format!(
-        "<conversation_summary>\n{}\n</conversation_summary>\n(The earlier part of this conversation was compacted into the summary above.)",
-        summary.trim()
-    )
+    format!("<conversation_summary>\n{}\n{SUMMARY_END}", summary.trim())
 }
 
 /// History after compaction: the summary, then the kept tail. A kept tail that
@@ -138,12 +135,24 @@ pub fn compacted_history(history: &[ChatMessage], cut: usize, summary: &str) -> 
             out.extend_from_slice(&tail[1..]);
         }
         _ => {
-            out.push(ChatMessage::user(block));
+            // The cut fell inside the current turn (its tool output alone fills
+            // the room): keep the request word for word, or the model loses
+            // track of what it is doing and answers an older question.
+            let request = history[..cut].iter().rev().find(|m| m.role == Role::User).and_then(|m| m.content.as_deref()).map(|c| match c.find(SUMMARY_END) {
+                Some(i) => c[i + SUMMARY_END.len()..].trim(),
+                None => c.trim(),
+            });
+            match request {
+                Some(r) if !r.is_empty() => out.push(ChatMessage::user(format!("{block}\n\nThe current request, which you are working on now:\n{r}"))),
+                _ => out.push(ChatMessage::user(block)),
+            }
             out.extend_from_slice(tail);
         }
     }
     out
 }
+
+const SUMMARY_END: &str = "</conversation_summary>\n(The earlier part of this conversation was compacted into the summary above.)";
 
 /// One no-tools call that summarizes `msgs`.
 pub async fn summarize(backend: &dyn Backend, msgs: &[ChatMessage], cancel: &CancellationToken) -> Result<String, String> {
@@ -225,6 +234,25 @@ mod tests {
         let h2 = vec![ChatMessage::user("a"), ChatMessage::assistant(Some("b".into()), vec![]), ChatMessage::assistant(None, vec![tc("1")]), ChatMessage::tool("1", "r")];
         let out2 = compacted_history(&h2, 2, "S");
         assert_eq!(out2.iter().map(|m| m.role).collect::<Vec<_>>(), [Role::User, Role::Assistant, Role::Tool]);
+        assert!(out2[0].content.as_deref().unwrap().ends_with("working on now:\na"), "the request survives a cut inside its turn");
+    }
+
+    #[test]
+    fn a_cut_inside_the_current_turn_keeps_the_request() {
+        // An old summary, then a turn whose tool output alone fills the room.
+        let h = vec![
+            ChatMessage::user(format!("{}\n\nsend the draft to Dana", summary_block("old"))),
+            ChatMessage::assistant(None, vec![tc("1")]),
+            ChatMessage::tool("1", "x".repeat(9000)),
+            ChatMessage::assistant(None, vec![tc("2")]),
+            ChatMessage::tool("2", "y".repeat(9000)),
+        ];
+        let cut = choose_cut(&h, 5000).unwrap();
+        assert_eq!(cut, 3, "the cut lands after the request");
+        let out = compacted_history(&h, cut, "S");
+        let first = out[0].content.as_deref().unwrap();
+        assert!(first.ends_with("working on now:\nsend the draft to Dana"), "{first}");
+        assert!(!first.contains("old"), "the old summary is not carried twice: {first}");
     }
 
     #[test]

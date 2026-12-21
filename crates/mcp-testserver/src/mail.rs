@@ -144,7 +144,8 @@ impl MailServer {
             "listFolders" => Ok(st["folders"].clone()),
             "listCategories" => Ok(json!(["Work", "Personal"])),
             "searchMessages" => {
-                let q = s(a, "query").ok_or("query is required")?;
+                // Like the real tool: the parameter must be present; "" matches everything.
+                let q = a.get("query").and_then(Value::as_str).ok_or("query is required")?;
                 let start = s(a, "startDate").and_then(|d| parse_day(d, false));
                 let end = s(a, "endDate").and_then(|d| parse_day(d, true));
                 let max = a.get("maxResults").and_then(Value::as_u64).unwrap_or(50).min(200) as usize;
@@ -178,7 +179,14 @@ impl MailServer {
                     .filter(|m| !b(a, "flaggedOnly").unwrap_or(false) || m["flagged"] == json!(true))
                     .collect();
                 hits.sort_by_key(|m| std::cmp::Reverse(date_of(m)));
-                Ok(Value::Array(hits.iter().take(max).map(header).collect()))
+                let total = hits.len();
+                let offset = a.get("offset").and_then(Value::as_u64);
+                let skip = offset.unwrap_or(0) as usize;
+                let page: Vec<Value> = hits.iter().skip(skip).take(max).map(header).collect();
+                Ok(match offset {
+                    Some(o) => json!({"messages": page, "totalMatches": total, "offset": o, "limit": max, "hasMore": skip + max < total}),
+                    None => Value::Array(page),
+                })
             }
             "getMessage" => {
                 let id = s(a, "messageId").ok_or("messageId is required")?;
@@ -197,6 +205,8 @@ impl MailServer {
                     out.push(match find_msg(st, id) {
                         Some(m) => {
                             let mut h = header(m);
+                            h["messageId"] = json!(id);
+                            h["ccList"] = m["ccList"].clone();
                             h["body"] = m["body"].clone();
                             h
                         }

@@ -24,6 +24,16 @@ struct Core {
     mcp_tools: Mutex<Vec<Arc<dyn tools::Tool>>>,
     mcp_servers: Mutex<Vec<Arc<tools::mcp::McpServer>>>,
     mcp_connecting: Mutex<bool>,
+    /// Background mail sync (None until it first runs, or when `[mail]` is off).
+    mail: Mutex<Option<MailStatus>>,
+}
+
+#[derive(Clone, Serialize)]
+struct MailStatus {
+    cached: i64,
+    last_sync: Option<String>,
+    error: Option<String>,
+    summary: Option<String>,
 }
 
 impl Core {
@@ -93,6 +103,7 @@ fn init_core() -> Result<Arc<Core>, String> {
         mcp_tools: Mutex::new(Vec::new()),
         mcp_servers: Mutex::new(Vec::new()),
         mcp_connecting: Mutex::new(true),
+        mail: Mutex::new(None),
     }))
 }
 
@@ -390,6 +401,12 @@ struct Status {
     default_profile: Option<String>,
     mcp: Vec<tools::mcp::McpServerStatus>,
     mcp_connecting: bool,
+    mail: Option<MailStatus>,
+    /// Context the model is loaded with, and the configured one.
+    loaded_context: Option<u64>,
+    context_tokens: u64,
+    /// The llama-server we run ourselves; None when the backend is LM Studio.
+    server: Option<backends::ServerState>,
     allowed_roots: Vec<AllowedRootEntry>,
     allow_all_folders: bool,
     mount_windows_drives: bool,
@@ -413,6 +430,10 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
                 default_profile: None,
                 mcp: vec![],
                 mcp_connecting: false,
+                mail: None,
+                loaded_context: None,
+                context_tokens: 0,
+                server: None,
                 allowed_roots: vec![],
                 allow_all_folders: false,
                 mount_windows_drives: false,
@@ -420,9 +441,9 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
         }
     };
     let backend = LlamaServerBackend::new(core.cfg.llama_server());
-    let (backend_up, model_available, error) = match backend.health().await {
-        Ok(h) => (true, h.model_available, None),
-        Err(e) => (false, false, Some(e.to_string())),
+    let (backend_up, model_available, loaded_context, error) = match backend.health().await {
+        Ok(h) => (true, h.model_available, h.loaded_context, None),
+        Err(e) => (false, false, None, Some(e.to_string())),
     };
     let allowed_roots = core.cfg.allowed_root_entries(&core.store).unwrap_or_default();
     Ok(Status {
@@ -438,6 +459,10 @@ async fn get_status(state: State<'_, AppState>) -> Result<Status, String> {
         default_profile: Some(core.cfg.agent.profile.clone()),
         mcp: core.mcp.lock().unwrap().clone(),
         mcp_connecting: *core.mcp_connecting.lock().unwrap(),
+        mail: core.mail.lock().unwrap().clone(),
+        loaded_context,
+        context_tokens: core.cfg.backend.context_tokens,
+        server: core.cfg.managed.as_ref().map(|m| m.state()),
         allowed_roots,
         allow_all_folders: core.cfg.workspace.allow_all_folders,
         mount_windows_drives: core.cfg.sandbox.mount_windows_drives,
@@ -457,6 +482,16 @@ pub fn run() {
         .setup(move |app| {
             if let Some(core) = core_bg {
                 let handle = app.handle().clone();
+                // Load the model now, so the first message does not wait for it.
+                if let Some(server) = core.cfg.managed.clone() {
+                    let h = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = server.ensure().await {
+                            tracing::error!("llama-server: {e}");
+                        }
+                        let _ = h.emit("status-updated", ());
+                    });
+                }
                 tauri::async_runtime::spawn(async move {
                     // First, before MCP's slower start: this may restart the
                     // distro, which would kill a run started in the meantime.
@@ -480,6 +515,33 @@ pub fn run() {
                     // A server whose app can close (Thunderbird) is checked every
                     // minute, so the status shows "offline" and recovers by itself.
                     let servers = core.mcp_servers.lock().unwrap().clone();
+                    // Local mail copy: read-only sync in the background.
+                    if core.cfg.mail.enabled
+                        && let Some(server) = servers.iter().find(|s| s.name == core.cfg.mail.server).cloned()
+                    {
+                        let (c, h) = (core.clone(), handle.clone());
+                        tauri::async_runtime::spawn(async move {
+                            let had_mail = c.store.mail_count().unwrap_or(0) > 0;
+                            let first = std::sync::atomic::AtomicBool::new(!had_mail);
+                            personal::run_sync_loop(server, c.store.clone(), c.cfg.mail.clone(), |res| {
+                                let cached = c.store.mail_count().unwrap_or(0);
+                                let last_sync = c.store.mail_sync_states().ok().and_then(|st| st.iter().filter_map(|s| s.last_sync.clone()).max());
+                                let (error, summary) = match res {
+                                    Ok(r) => (r.folders.iter().find_map(|f| f.error.clone()), Some(r.summary())),
+                                    Err(e) => (Some(format!("{e:#}")), None),
+                                };
+                                *c.mail.lock().unwrap() = Some(MailStatus { cached, last_sync, error, summary });
+                                // The local search tool appears once the copy has mail.
+                                if cached > 0 && first.swap(false, std::sync::atomic::Ordering::Relaxed)
+                                    && let Err(e) = c.rebuild_agents()
+                                {
+                                    tracing::error!("failed to rebuild agents after the first mail sync: {e}");
+                                }
+                                let _ = h.emit("status-updated", ());
+                            })
+                            .await;
+                        });
+                    }
                     if !servers.is_empty() {
                         loop {
                             tokio::time::sleep(std::time::Duration::from_secs(60)).await;

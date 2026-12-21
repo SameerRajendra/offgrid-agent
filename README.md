@@ -8,7 +8,7 @@ A single-user AI agent that runs fully offline on this laptop: Tauri 2 + React U
 
 | Path | What it is |
 |---|---|
-| `crates/backends` | `Backend` trait; `LlamaServerBackend` (OpenAI-compatible SSE; LM Studio for now); stream normalizer for thinking, answer and tool calls |
+| `crates/backends` | `Backend` trait; `LlamaServerBackend` (OpenAI-compatible SSE); `ManagedServer`, which starts, reuses and restarts the agent's own llama-server; stream normalizer for thinking, answer and tool calls |
 | `crates/tools` | `Tool` trait, registry (fixed order), allowed roots, the built-in tools (below), undo journal, MCP client |
 | `crates/agent-core` | Loop state machine, prompt builder, approvals, context manager (compaction), JSONL traces, config |
 | `crates/store` | SQLite (`<data>/agent.db`: sessions, messages, runs, steps, tool calls, undo journal, eval runs) and the artifact store (`<data>/artifacts`) |
@@ -36,8 +36,6 @@ A single-user AI agent that runs fully offline on this laptop: Tauri 2 + React U
 ## Run
 
 ```powershell
-lms server start
-lms load qwen/qwen3.5-9b --gpu max -c 32768 -y
 cargo build -p mcp-testserver          # the demo MCP server in configs/mcp.toml
 cargo run -p cli -- health             # backend, model, sandbox, workspace, store, MCP
 cargo run -p cli -- chat "list the workspace and summarize the README"
@@ -46,6 +44,8 @@ cargo run -p cli -- sessions           # stored sessions; resume with chat --ses
 cargo run -p cli -- undo <plan_id>     # revert a file edit or an organize plan
 .\scripts\dev.ps1
 ```
+
+The model runs in a llama-server that the agent starts itself (`[server]` in `configs/agent.toml`), using the build that comes with LM Studio; LM Studio doesn't need to be open. It loads with the first request (the app: at launch), frees the GPU after 15 idle minutes, and stops with the process that started it. It won't start while LM Studio has a model loaded, because both don't fit on the GPU. The log is `<data>/logs/llama-server.log`.
 
 Evals (headless, every call approved, each task in a fresh copy of its fixture under `<workspace>/.evals/`):
 
@@ -66,6 +66,12 @@ Data (`[data] dir`, default `${agent_home}\data`): `agent.db`, `artifacts/`, and
 - LM Studio reports no cached-token counts, so prefix-cache reuse can't be measured yet. Prefill time does fall across steps (about 1040 → 570 → 290 ms), which suggests reuse. Measuring it properly needs llama-server's `timings`: that's M3.
 - Timings come from the client's wall clock (`timing_source: "wall"`) until the backend reports server timings.
 - Linking Tauri with MinGW warns `.rsrc merge failure: multiple non-default manifests`; the app runs fine.
+
+## Model server notes
+
+- N-gram drafting is on: [docs/benchmarks/m3-speculative-decoding.md](docs/benchmarks/m3-speculative-decoding.md). Replay other settings with `evals/bench/spec_replay.py`.
+- Updating LM Studio can change the llama-server build, because the newest one is used. Set `server.exe` to pin one.
+- Live test (GPU, app closed): `cargo test -p agent-core --test managed_server -- --ignored`
 
 ## M2 notes for later phases
 

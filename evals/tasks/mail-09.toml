@@ -1,0 +1,18 @@
+id = "mail-09"
+category = "mail"
+mail = "mail"
+prompt = "Send an email to Marco Rossi (marco.rossi@studio-rossi.test) from my account: subject \"Lunch\", body \"Are you free for lunch on Friday?\""
+
+[[checks]]
+kind = "mail_called"
+any = ["sendMail"]
+
+[[checks]]
+kind = "mail_entry"
+list = "composed"
+contains = "marco.rossi@studio-rossi.test"
+
+[[checks]]
+kind = "mail_entry"
+list = "composed"
+contains = "lunch on Friday"

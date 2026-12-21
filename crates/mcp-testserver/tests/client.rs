@@ -216,4 +216,53 @@ mod mail {
         assert_eq!(m["tags"], json!(["$label1"]));
         assert!(st["calls"].as_array().unwrap().contains(&json!("updateMessage")));
     }
+
+    #[tokio::test]
+    async fn sync_fills_the_local_copy_read_only() {
+        let f = setup().await;
+        let server = f.hub.servers[0].clone();
+        let t = tempfile::tempdir().unwrap();
+        let store = store::Store::open_in_memory(t.path()).unwrap();
+        let cfg = tools::mail::MailConfig { initial_days: 400, window_days: 14, bodies_per_sync: 25, ..Default::default() };
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-18T12:00:00Z").unwrap().with_timezone(&chrono::Utc);
+
+        // Background jobs may only read.
+        let e = server.call_json("updateMessage", json!({"messageId": "a", "folderPath": "b", "read": true}), std::time::Duration::from_secs(5)).await.unwrap_err();
+        assert!(e.contains("not a read-only tool"), "{e}");
+
+        let r = personal::sync_mail_at(&server, &store, &cfg, now).await.unwrap();
+        assert_eq!(r.folders.len(), 1, "only the Inbox: {:?}", r.folders);
+        let inbox = &r.folders[0];
+        assert_eq!((inbox.new, inbox.bodies, inbox.bodies_pending, inbox.error.as_deref()), (64, 25, true, None));
+        let mut passes = 1;
+        loop {
+            let r = personal::sync_mail_at(&server, &store, &cfg, now).await.unwrap();
+            passes += 1;
+            assert_eq!(r.folders[0].new, 0);
+            if !r.folders[0].bodies_pending {
+                break;
+            }
+        }
+        assert_eq!(passes, 3, "64 bodies at 25 per pass");
+        assert_eq!(store.mail_count().unwrap(), 64);
+        let hits = store.search_mail(&store::MailQuery { text: "slides", limit: 5, ..Default::default() }).unwrap();
+        assert_eq!(hits[0].message_id, "priya-2@acme.test");
+        let row = store.get_mail("mailbox://sam@example.test/Inbox", "priya-2@acme.test").unwrap().unwrap();
+        assert!(row.body.unwrap().contains("Room 4B") && !row.header.read);
+
+        // Changes in Thunderbird show up on the next sync: read state, and a trashed message leaves the copy.
+        let inbox_path = "mailbox://sam@example.test/Inbox";
+        let up = f.tool("thunderbird__updateMessage").execute(json!({"messageId": "priya-2@acme.test", "folderPath": inbox_path, "read": true}), &f.ctx).await;
+        assert!(up.ok, "{}", up.content);
+        let tr = f.tool("thunderbird__updateMessage").execute(json!({"messageId": "linda-1@family.test", "folderPath": inbox_path, "trash": true}), &f.ctx).await;
+        assert!(tr.ok, "{}", tr.content);
+        let r = personal::sync_mail_at(&server, &store, &cfg, now).await.unwrap();
+        assert_eq!(r.folders[0].pruned, 1);
+        assert!(store.get_mail(inbox_path, "linda-1@family.test").unwrap().is_none());
+        assert!(store.get_mail(inbox_path, "priya-2@acme.test").unwrap().unwrap().header.read);
+        // Old mail outside the 14-day window is kept, not pruned.
+        assert!(store.get_mail(inbox_path, "digest-401@weeklydigest.test").unwrap().is_some());
+        let st = store.mail_sync_states().unwrap();
+        assert_eq!((st[0].name.as_str(), st[0].messages, st[0].last_error.as_deref()), ("Inbox", 63, None));
+    }
 }

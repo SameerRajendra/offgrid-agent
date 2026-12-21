@@ -158,6 +158,9 @@ struct Run<'a> {
     state: LoopState,
     /// Set once a tool returned external content (mail) in this run.
     untrusted_seen: Arc<std::sync::atomic::AtomicBool>,
+    /// Context settings for this run: the configured window, lowered to what
+    /// the server actually loaded (a smaller window truncates prompts silently).
+    context: ContextSettings,
 }
 
 impl Run<'_> {
@@ -207,7 +210,14 @@ impl Agent {
 
     /// Like [`Agent::run`], with a run id chosen by the caller (so it can cancel by id).
     pub async fn run_with_id(&self, run_id: String, session: &mut Session, user_text: &str, events: &UnboundedSender<AgentEvent>, cancel: CancellationToken) -> RunSummary {
-        let mut run = Run { run_id, session_id: session.id.clone(), events, state: LoopState::Idle, untrusted_seen: Arc::default() };
+        let mut context = self.settings.context.clone();
+        if let Some(loaded) = self.backend.loaded_context().await
+            && loaded < context.context_tokens
+        {
+            tracing::warn!(loaded, configured = context.context_tokens, "the model is loaded with a smaller context than configured; compacting within the loaded window");
+            context.context_tokens = loaded;
+        }
+        let mut run = Run { run_id, session_id: session.id.clone(), events, state: LoopState::Idle, untrusted_seen: Arc::default(), context };
         run.emit(AgentEvent::RunStarted { run_id: run.run_id.clone(), session_id: run.session_id.clone() });
         let profile = self.settings.profile.name.clone();
         self.store_do("recording run start", |st| {
@@ -229,6 +239,10 @@ impl Agent {
         // Calls the user denied in this run; an identical repeat is refused without asking again.
         let mut denied: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut last_answer = String::new();
+        // Steps in a row whose every call was a refused exact repeat: a model
+        // stuck in a loop. The third one ends the run instead of using up the cap.
+        let mut stuck_steps = 0u32;
+        let request: String = user_text.chars().take(200).collect();
         let (status, error) = loop {
             if cancel.is_cancelled() {
                 break (RunStatus::Cancelled, None);
@@ -279,6 +293,7 @@ impl Agent {
 
             let mut tool_ms = 0u64;
             let mut cancelled = false;
+            let mut all_repeats = true;
             for call in &out.calls {
                 run.to(LoopState::ToolCallParsed);
                 // `ms` is execution time only; time spent waiting for approval is excluded.
@@ -296,7 +311,7 @@ impl Agent {
                     },
                     Some(&at) if self.tools.get(&call.name).is_some_and(|t| t.risk() == RiskTier::Read) => CallOutcome {
                         result: ToolResult::err(format!(
-                            "you already called {} with exactly these arguments in step {at}; its result is above. Do not repeat it: use that result, change the arguments, or answer.",
+                            "you already called {} with exactly these arguments in step {at}; its result is above. Do not repeat it. The user's request is: \"{request}\". Take the next step toward it with a different tool or different arguments, or answer.",
                             call.name
                         )),
                         ms: 0,
@@ -304,7 +319,10 @@ impl Agent {
                         risk: Some(RiskTier::Read),
                         args: call.args.clone(),
                     },
-                    _ => self.handle_call(call, &mut run, session.auto_approve_writes, &cancel).await,
+                    _ => {
+                        all_repeats = false;
+                        self.handle_call(call, &mut run, session.auto_approve_writes, &cancel).await
+                    }
                 };
                 if decision == CallDecision::Deny {
                     denied.insert(key.clone());
@@ -366,6 +384,10 @@ impl Agent {
             if cancelled {
                 break (RunStatus::Cancelled, None);
             }
+            stuck_steps = if all_repeats { stuck_steps + 1 } else { 0 };
+            if stuck_steps >= 3 {
+                break (RunStatus::Error, Some("stopped: the model kept repeating the same call. Try rephrasing the request.".to_string()));
+            }
         };
 
         run.to(match status {
@@ -381,7 +403,7 @@ impl Agent {
 
     /// Compacts the oldest turns when the next request would pass the threshold.
     async fn maybe_compact(&self, session: &mut Session, run: &Run<'_>, cancel: &CancellationToken) {
-        let cs = &self.settings.context;
+        let cs = &run.context;
         let budget = cs.budget(self.settings.profile.max_tokens);
         let chars = context::request_chars(&self.prompt.build(&session.history), self.prompt.tools());
         let before = context::estimate_tokens(chars, session.calibration);
@@ -620,11 +642,13 @@ mod tests {
         steps: Mutex<VecDeque<(Vec<BackendEvent>, bool)>>,
         repeat_last: bool,
         requests: Mutex<Vec<ChatRequest>>,
+        /// What `loaded_context` reports (None: the server does not say).
+        loaded: Option<u64>,
     }
 
     impl Mock {
         fn new(steps: Vec<Vec<BackendEvent>>) -> Self {
-            Self { steps: Mutex::new(steps.into_iter().map(|s| (s, false)).collect()), repeat_last: false, requests: Mutex::default() }
+            Self { steps: Mutex::new(steps.into_iter().map(|s| (s, false)).collect()), repeat_last: false, requests: Mutex::default(), loaded: None }
         }
     }
 
@@ -658,7 +682,10 @@ mod tests {
             Ok(if hang { s.chain(futures::stream::pending()).boxed() } else { s.boxed() })
         }
         async fn health(&self) -> Result<HealthInfo, BackendError> {
-            Ok(HealthInfo { ok: true, models: vec![], model_available: true })
+            Ok(HealthInfo { ok: true, models: vec![], model_available: true, loaded_context: self.loaded })
+        }
+        async fn loaded_context(&self) -> Option<u64> {
+            self.loaded
         }
     }
 
@@ -956,6 +983,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compacts_within_the_window_the_server_actually_loaded() {
+        // Configured for 32K, but the server loaded 5K: without lowering the
+        // budget nothing would compact and the server would cut the prompt itself.
+        let mut mock = Mock::new(vec![
+            vec![call("c1", "fs_read", json!({"path":"mid.txt"})), done()],
+            vec![call("c2", "fs_read", json!({"path":"mid.txt", "max_lines": 399})), done()],
+            vec![answer("The user asked to read mid.txt twice."), done()], // summarizer
+            vec![answer("finished"), done()],
+        ]);
+        mock.loaded = Some(4096 + 1024);
+        let mut f = fixture(mock, Arc::new(DenyAll), None, 8);
+        let ws = f.agent.roots.workspace().to_path_buf();
+        std::fs::write(ws.join("mid.txt"), (1..=150).map(|i| format!("row {i:03} ......................\n")).collect::<String>()).unwrap();
+        f.agent.settings.context = ContextSettings { context_tokens: 32_768, ..Default::default() };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "read mid.txt twice", &tx, CancellationToken::new()).await;
+        assert_eq!(r.status, RunStatus::Done, "{:?}", r.error);
+        assert!(drain(&mut rx).iter().any(|e| matches!(e, AgentEvent::ContextCompacted { .. })), "compaction follows the loaded window");
+    }
+
+    #[tokio::test]
     async fn exact_repeat_of_a_read_call_is_refused() {
         let mock = Mock::new(vec![
             vec![call("c1", "fs_read", json!({"path":"README.md"})), done()],
@@ -969,6 +1018,21 @@ mod tests {
         assert!(s.history[2].content.as_deref().unwrap().contains("ok=\"true\""));
         let second = s.history[4].content.as_deref().unwrap();
         assert!(second.contains("already called fs_read") && second.contains("step 1"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn a_model_stuck_repeating_a_call_is_stopped() {
+        let mut mock = Mock::new(vec![vec![call("c1", "fs_read", json!({"path":"README.md"})), done()]]);
+        mock.repeat_last = true;
+        let f = fixture(mock, Arc::new(DenyAll), None, 12);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "send the lunch email", &tx, CancellationToken::new()).await;
+        assert_eq!(r.status, RunStatus::Error);
+        assert_eq!(r.steps, 4, "one real call, then three refused repeats");
+        assert!(r.error.unwrap().contains("repeating"));
+        let refusal = s.history[4].content.as_deref().unwrap();
+        assert!(refusal.contains("The user's request is: \"send the lunch email\""), "{refusal}");
     }
 
     #[tokio::test]

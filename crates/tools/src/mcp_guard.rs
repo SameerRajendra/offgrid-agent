@@ -66,6 +66,8 @@ pub struct ToolPolicy {
     /// item with only these fields; `name:N` cuts a field to N characters.
     /// Keeps a 55-message search to a few thousand tokens.
     pub list_fields: Option<Vec<String>>,
+    /// Added to a validation error for this tool: how to call it right.
+    pub error_hint: Option<String>,
 }
 
 /// `text` as a compact listing if it is JSON holding a list of objects:

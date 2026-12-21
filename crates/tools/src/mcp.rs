@@ -394,7 +394,8 @@ impl McpServer {
         let errs = validate(&r.schema, &Value::Object(args.clone()));
         if !errs.is_empty() {
             let schema = serde_json::to_string(&self.policy.compact_schema(remote, &r.raw_schema)).unwrap_or_default();
-            return Err(format!("invalid arguments for {via}: {}. Parameters: {schema}", errs.join("; ")));
+            let hint = r.policy.error_hint.as_deref().map(|h| format!(" {h}")).unwrap_or_default();
+            return Err(format!("invalid arguments for {via}: {}.{hint} Parameters: {schema}", errs.join("; ")));
         }
         Ok(args)
     }
@@ -441,6 +442,23 @@ impl McpServer {
             }
             Err(e) => ToolResult::err(e),
         }
+    }
+
+    /// For background jobs (mail sync): one call to a tool tiered Read, its
+    /// result parsed as JSON. Anything that could change data is refused here,
+    /// so a job can never send, move or delete. `{"error": ...}` becomes Err.
+    pub async fn call_json(&self, tool: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+        let remote = self.tools.get(tool).ok_or_else(|| format!("{}.{tool} does not exist", self.name))?;
+        if remote.tier != RiskTier::Read || self.policy.tier_for(tool, remote.tier, &args) != RiskTier::Read {
+            return Err(format!("{}.{tool} is not a read-only tool; background jobs may not call it", self.name));
+        }
+        let Value::Object(map) = args else { return Err("arguments must be an object".into()) };
+        let text = self.raw_call(tool, map, &CancellationToken::new(), timeout).await?;
+        let v: Value = serde_json::from_str(text.trim()).map_err(|e| format!("{}.{tool} returned non-JSON ({e}): {}", self.name, crate::util::first_line(&text, 200)))?;
+        if let Some(e) = v.get("error").and_then(Value::as_str) {
+            return Err(e.to_string());
+        }
+        Ok(v)
     }
 
     /// The health tool answers (the server may be up while its app is closed).

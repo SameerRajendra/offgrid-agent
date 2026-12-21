@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use agent_core::{AgentConfig, AgentEvent, ChannelApprover, Decision, RunStatus, Session, build_agent};
 use anyhow::{Context, Result};
-use backends::{Backend, Channel, LlamaServerBackend};
+use backends::Channel;
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -60,6 +60,11 @@ enum Cmd {
     },
     /// Check the backend, the model, the sandbox distro and the workspace.
     Health,
+    /// The local mail copy synced from Thunderbird.
+    Mail {
+        #[command(subcommand)]
+        action: MailCmd,
+    },
     /// Run the offline eval suite (evals/tasks) headless, every call approved.
     Eval {
         /// Only tasks whose id matches this glob, e.g. "code-*".
@@ -80,6 +85,22 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum MailCmd {
+    /// Sync now (read-only calls to Thunderbird), until every body is fetched.
+    Sync,
+    /// Search the local copy: words (prefix match), from:, subject:, body:.
+    Search {
+        query: Vec<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        unread: bool,
+    },
+    /// Folders synced, message counts and the last sync.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -113,6 +134,7 @@ async fn main() -> Result<()> {
     let cfg = load_config(cli.config)?;
     match cli.cmd {
         Cmd::Health => health(&cfg).await,
+        Cmd::Mail { action } => mail_cmd(&cfg, action).await,
         Cmd::Chat { prompt, yes, profile, think, session } => {
             let profile = if think { Some("think".to_string()) } else { profile };
             chat(&cfg, prompt.join(" "), yes, profile, session).await
@@ -225,7 +247,7 @@ fn sessions(cfg: &AgentConfig, limit: usize) -> Result<()> {
 
 async fn health(cfg: &AgentConfig) -> Result<()> {
     println!("config     {}", cfg.source.display());
-    let backend = LlamaServerBackend::new(cfg.llama_server());
+    let backend = cfg.build_backend();
     match backend.health().await {
         Ok(h) => {
             let mark = if h.model_available { format!("{GREEN}ok{RESET}") } else { format!("{YELLOW}model not listed{RESET}") };
@@ -233,7 +255,21 @@ async fn health(cfg: &AgentConfig) -> Result<()> {
             if !h.model_available {
                 println!("           available: {}", h.models.join(", "));
             }
+            match h.loaded_context {
+                Some(n) if n < cfg.backend.context_tokens && cfg.managed.is_some() => {
+                    println!("context    {YELLOW}{n} tokens loaded{RESET}, {} configured: the running llama-server was started with other settings; close it", cfg.backend.context_tokens)
+                }
+                Some(n) if n < cfg.backend.context_tokens => println!(
+                    "context    {YELLOW}{n} tokens loaded{RESET}, {} configured: long chats compact often. Reload with:\n           lms unload {m} && lms load {m} --context-length {}",
+                    cfg.backend.context_tokens,
+                    cfg.backend.context_tokens,
+                    m = cfg.backend.model
+                ),
+                Some(n) => println!("context    {GREEN}ok{RESET} {n} tokens loaded"),
+                None => {}
+            }
         }
+        Err(_) if cfg.managed.is_some() => println!("backend    {DIM}not running{RESET} {} — llama-server starts with the first request", cfg.backend.base_url),
         Err(e) => println!("backend    {RED}down{RESET} {e}\n           start it with: lms server start"),
     }
     let sb = cfg.sandbox.is_available().await;
@@ -268,6 +304,55 @@ async fn health(cfg: &AgentConfig) -> Result<()> {
             }
         }
         Err(e) => println!("mcp        {RED}error{RESET} {e:#}"),
+    }
+    Ok(())
+}
+
+async fn mail_cmd(cfg: &AgentConfig, action: MailCmd) -> Result<()> {
+    let store = cfg.open_store()?;
+    match action {
+        MailCmd::Sync => {
+            let hub = cfg.connect_mcp().await?;
+            let server = hub.servers.iter().find(|s| s.name == cfg.mail.server).ok_or_else(|| anyhow::anyhow!("no MCP server named {:?} is connected (see mcp.toml)", cfg.mail.server))?;
+            for pass in 1..=50 {
+                let r = personal::sync_mail(server, &store, &cfg.mail).await?;
+                for f in &r.folders {
+                    match &f.error {
+                        None => println!("{GREEN}✓{RESET} {} — {} new, {} updated, {} bodies, {} removed", f.name, f.new, f.updated, f.bodies, f.pruned),
+                        Some(e) => println!("{RED}✗{RESET} {} — {e}", f.name),
+                    }
+                }
+                if !r.folders.iter().any(|f| f.bodies_pending) {
+                    println!("{} messages cached", r.cached);
+                    break;
+                }
+                println!("pass {pass}: more bodies to fetch…");
+            }
+        }
+        MailCmd::Search { query, limit, unread } => {
+            let text = query.join(" ");
+            let hits = store.search_mail(&store::MailQuery { text: &text, unread_only: unread, limit, ..Default::default() })?;
+            if hits.is_empty() {
+                println!("no match ({} messages cached)", store.mail_count()?);
+            }
+            for h in hits {
+                let mark = if h.read { " " } else { "●" };
+                println!("{mark} {}  {}  {}", h.date.get(..16).unwrap_or(&h.date).replace('T', " "), h.author, h.subject);
+                if !h.excerpt.is_empty() {
+                    println!("    {}", h.excerpt.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+            }
+        }
+        MailCmd::Status => {
+            let states = store.mail_sync_states()?;
+            if states.is_empty() {
+                println!("not synced yet; run: agent mail sync");
+            }
+            for s in states {
+                let err = s.last_error.map(|e| format!(" {RED}last error:{RESET} {e}")).unwrap_or_default();
+                println!("{} ({}) — {} messages, last sync {}{err}", s.name, s.account, s.messages, s.last_sync.as_deref().unwrap_or("never"));
+            }
+        }
     }
     Ok(())
 }

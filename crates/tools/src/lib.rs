@@ -5,6 +5,7 @@ pub mod extract;
 pub mod fs;
 pub mod journal;
 pub mod mcp;
+pub mod mail;
 pub mod mcp_guard;
 pub mod organize;
 pub mod python;

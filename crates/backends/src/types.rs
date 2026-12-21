@@ -146,6 +146,9 @@ pub struct HealthInfo {
     pub ok: bool,
     pub models: Vec<String>,
     pub model_available: bool,
+    /// Context the model is loaded with, when the server reports it.
+    #[serde(default)]
+    pub loaded_context: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -156,6 +159,8 @@ pub enum BackendError {
     Http { status: u16, body: String },
     #[error("stream error: {0}")]
     Stream(String),
+    #[error("model server: {0}")]
+    Server(String),
     #[error("bad response: {0}")]
     Decode(String),
 }

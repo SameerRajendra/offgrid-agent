@@ -118,6 +118,13 @@ export interface McpServerStatus {
   error: string | null;
 }
 
+export interface MailStatus {
+  cached: number;
+  last_sync: string | null;
+  error: string | null;
+  summary: string | null;
+}
+
 export interface AllowedRootEntry {
   path: string;
   source: "config" | "user";
@@ -140,6 +147,12 @@ export interface Status {
   default_profile: string | null;
   mcp: McpServerStatus[];
   mcp_connecting?: boolean;
+  /** Background mail sync; null until it first runs. */
+  mail?: MailStatus | null;
+  loaded_context?: number | null;
+  context_tokens?: number;
+  /** The llama-server the app runs itself; null with LM Studio. */
+  server?: { state: "stopped" | "starting" | "ready" } | { state: "failed"; message: string } | null;
   allowed_roots?: AllowedRootEntry[];
   allow_all_folders?: boolean;
   mount_windows_drives?: boolean;

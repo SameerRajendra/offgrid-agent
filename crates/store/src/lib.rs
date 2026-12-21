@@ -4,6 +4,7 @@
 //! Calls are synchronous and short; the connection sits behind a mutex.
 
 pub mod artifacts;
+pub mod mail;
 pub mod schema;
 
 use std::path::Path;
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use artifacts::{ArtifactSlice, ArtifactStore};
+pub use mail::{MailHeader, MailHit, MailQuery, MailRow, MailSyncState};
 
 pub struct Store {
     conn: Mutex<Connection>,

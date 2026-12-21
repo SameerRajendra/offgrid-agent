@@ -19,5 +19,7 @@ chrono.workspace = true
 [dev-dependencies]
 tools.workspace = true
 tempfile.workspace = true
+store.workspace = true
+personal.workspace = true
 toml.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

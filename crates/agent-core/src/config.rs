@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use backends::{LlamaServerConfig, SamplingProfile};
+use backends::{Backend, LlamaServerBackend, LlamaServerConfig, ManagedBackend, ManagedServer, SamplingProfile, ServerConfig};
 use serde::{Deserialize, Serialize};
 use tools::SandboxConfig;
 
@@ -95,12 +96,22 @@ pub struct DataConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentConfig {
     pub backend: BackendConfig,
+    /// The llama-server this agent runs itself. Missing or disabled: `backend`
+    /// is a server someone else runs (LM Studio).
+    #[serde(default)]
+    pub server: Option<ServerConfig>,
+    /// Built from `server` on load; shared by every clone of this config.
+    #[serde(skip)]
+    pub managed: Option<Arc<ManagedServer>>,
     pub agent: AgentSettings,
     pub profiles: BTreeMap<String, SamplingProfile>,
     pub workspace: WorkspaceConfig,
     #[serde(default)]
     pub sandbox: SandboxConfig,
     pub data: DataConfig,
+    /// Background sync of the local mail cache (M2b).
+    #[serde(default)]
+    pub mail: tools::mail::MailConfig,
     /// File this config was loaded from.
     #[serde(skip)]
     pub source: PathBuf,
@@ -124,6 +135,10 @@ impl AgentConfig {
             bail!("agent.profile = {:?} is not defined under [profiles]", cfg.agent.profile);
         }
         cfg.source = path.to_path_buf();
+        cfg.managed = cfg.server.clone().filter(|s| s.enabled).map(|s| {
+            let log = cfg.data.dir.join("logs").join("llama-server.log");
+            Arc::new(ManagedServer::new(s, cfg.llama_server(), cfg.backend.context_tokens, log))
+        });
         Ok(cfg)
     }
 
@@ -154,6 +169,14 @@ impl AgentConfig {
     pub fn profile(&self, name: Option<&str>) -> Result<SamplingProfile> {
         let n = name.unwrap_or(&self.agent.profile);
         self.profiles.get(n).cloned().with_context(|| format!("unknown profile {n:?}; have {:?}", self.profiles.keys().collect::<Vec<_>>()))
+    }
+
+    /// The model backend: over our own llama-server when `[server]` is on.
+    pub fn build_backend(&self) -> Arc<dyn Backend> {
+        match &self.managed {
+            Some(m) => Arc::new(ManagedBackend::new(m.clone())),
+            None => Arc::new(LlamaServerBackend::new(self.llama_server())),
+        }
     }
 
     pub fn llama_server(&self) -> LlamaServerConfig {
@@ -399,11 +422,14 @@ mod tests {
         std::fs::create_dir_all(&docs).unwrap();
         let cfg = AgentConfig {
             backend: BackendConfig { id: "m".into(), base_url: "http://x".into(), model: "m".into(), send_chat_template_kwargs: false, context_tokens: 4096 },
+            server: None,
+            managed: None,
             agent: AgentSettings { step_cap: 4, system_prompt: "s".into(), max_tool_output_chars: 1000, auto_approve_writes: false, profile: "fast".into(), compact_ratio: 0.75, mcp_config: "m".into() },
             profiles: BTreeMap::new(),
             workspace: WorkspaceConfig { path: ws.clone(), extra_roots: vec![], allow_all_folders: false },
             sandbox: SandboxConfig::default(),
             data: DataConfig { dir: tmp.path().join("data") },
+            mail: Default::default(),
             source: PathBuf::new(),
         };
         let st = store::Store::open_in_memory(&tmp.path().join("art")).unwrap();

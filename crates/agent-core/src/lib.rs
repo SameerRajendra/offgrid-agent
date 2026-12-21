@@ -13,7 +13,6 @@ pub mod trace;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use backends::{Backend, LlamaServerBackend};
 use tools::{AllowedRoots, ToolRegistry};
 
 pub use agent_loop::{Agent, LoopSettings, LoopState, RunSummary, Session, new_run_id};
@@ -35,10 +34,14 @@ pub fn build_agent(
     store: Option<Arc<Store>>,
     extra: &[Arc<dyn tools::Tool>],
 ) -> Result<Agent> {
-    let backend: Arc<dyn Backend> = Arc::new(LlamaServerBackend::new(cfg.llama_server()));
+    let backend = cfg.build_backend();
     let mut tools = ToolRegistry::with_builtins();
     for t in extra {
         tools.register(t.clone());
+    }
+    // The local mail copy is searchable once the background sync has filled it.
+    if cfg.mail.enabled && store.as_ref().is_some_and(|s| s.mail_count().unwrap_or(0) > 0) {
+        tools.register(Arc::new(tools::mail::MailLocalSearch));
     }
     let extra_roots = cfg.effective_extra_roots(store.as_deref());
     let sandbox_mounts = cfg.effective_sandbox_mounts(store.as_deref());

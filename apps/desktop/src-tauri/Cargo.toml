@@ -19,6 +19,7 @@ agent-core.workspace = true
 backends.workspace = true
 tools.workspace = true
 store.workspace = true
+personal.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true

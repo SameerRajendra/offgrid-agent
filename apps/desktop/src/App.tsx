@@ -197,9 +197,31 @@ export default function App() {
         <span className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Local Agent</span>
         {status && (
           <>
-            <Dot ok={status.backend_up && status.model_available} label={status.model ?? "no model"} title={status.error ?? status.backend_url ?? ""} />
+            {status.server?.state === "starting" ? (
+              <span className="text-neutral-400">{status.model}: loading…</span>
+            ) : (
+              <Dot
+                ok={status.backend_up && status.model_available}
+                label={status.model ?? "no model"}
+                title={(status.server?.state === "failed" ? status.server.message : status.error) ?? status.backend_url ?? ""}
+              />
+            )}
             <Dot ok={status.sandbox_ok} label="sandbox" />
+            {status.loaded_context != null && status.context_tokens != null && status.loaded_context < status.context_tokens && (
+              <Dot
+                ok={false}
+                label={`context ${Math.round(status.loaded_context / 1024)}K of ${Math.round(status.context_tokens / 1024)}K`}
+                title={status.server ? `The running llama-server was started with ${status.loaded_context} tokens of context; the agent is set up for ${status.context_tokens}. Close it and restart the app.` : `LM Studio loaded the model with ${status.loaded_context} tokens of context; the agent is set up for ${status.context_tokens}. Long chats will be compacted often. Reload it in LM Studio with context length ${status.context_tokens}, or run: lms unload ${status.model} && lms load ${status.model} --context-length ${status.context_tokens}`}
+              />
+            )}
             {status.mcp_connecting && <span className="text-neutral-400">mcp: connecting…</span>}
+            {status.mail && (
+              <Dot
+                ok={!status.mail.error}
+                label={`mail: ${status.mail.cached.toLocaleString()} cached`}
+                title={[status.mail.summary, status.mail.last_sync && `last sync ${new Date(status.mail.last_sync).toLocaleString()}`, status.mail.error && `error: ${status.mail.error}`].filter(Boolean).join("\n")}
+              />
+            )}
             {status.mcp.map((m) => (
               <Dot key={m.name} ok={m.ok} label={m.ok || m.tools.length === 0 ? `mcp: ${m.name}` : `${m.name}: offline`} title={m.ok ? `${m.tools.length} tools` : (m.error ?? "")} />
             ))}

@@ -30,7 +30,7 @@ pub struct OrganizeOp {
     /// Source path (move, rename, copy).
     #[serde(default)]
     pub from: Option<String>,
-    /// Target path. For move and copy, an existing folder (or one made earlier in the plan) means "into that folder".
+    /// Target path. For move and copy, an existing folder (or one made earlier in the plan) means "into that folder". For rename, a bare name (no folder) keeps the item in its folder.
     pub to: String,
 }
 
@@ -228,13 +228,19 @@ pub fn plan(roots: &AllowedRoots, ops: &[OrganizeOp]) -> Result<Plan, String> {
     let mut resolved = Vec::new();
     for (i, o) in ops.iter().enumerate() {
         let n = i + 1;
-        let to = resolve(&o.to).map_err(|e| format!("op {n}: {e}"))?;
         let from = match (o.op.as_str(), &o.from) {
             ("mkdir", _) => None,
             ("move" | "rename" | "copy", Some(f)) => Some(resolve(f).map_err(|e| format!("op {n}: {e}"))?),
             ("move" | "rename" | "copy", None) => return Err(format!("op {n} ({}) needs \"from\"", o.op)),
             (other, _) => return Err(format!("op {n}: unknown op {other:?}; use mkdir, move, rename or copy")),
         };
+        // "rename photos/A.JPG to a.jpg" means photos/a.jpg, not a.jpg in the workspace root.
+        let bare = !o.to.contains(['/', '\\', ':']) && o.to != "." && o.to != "..";
+        let target = match (&from, o.op.as_str()) {
+            (Some(f), "rename") if bare => f.parent().map(|d| d.join(&o.to).to_string_lossy().into_owned()).unwrap_or_else(|| o.to.clone()),
+            _ => o.to.clone(),
+        };
+        let to = resolve(&target).map_err(|e| format!("op {n}: {e}"))?;
         for p in from.iter().chain(std::iter::once(&to)) {
             vfs.load_to(roots, p)?;
             if let Some(parent) = p.parent() {
@@ -700,6 +706,16 @@ mod tests {
         assert!(!FsTrash.execute(json!({"paths":["."]}), &ctx).await.ok);
         assert!(!FsTrash.execute(json!({"paths":["nope.txt"]}), &ctx).await.ok);
         assert!(matches!(FsTrash.preview(&json!({"paths":["keep.txt"]}), &ctx).await, Some(Preview::Tree { .. })));
+    }
+
+    #[tokio::test]
+    async fn renaming_to_a_bare_name_keeps_the_folder() {
+        let (_t, ctx, _st) = setup();
+        let ws = ctx.roots.workspace().to_path_buf();
+        let r = FsOrganize.execute(json!({"ops":[{"op":"rename","from":"inbox/notes.txt","to":"Notes.md"},{"op":"move","from":"inbox/a.pdf","to":"a.pdf"}]}), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert!(ws.join("inbox/Notes.md").is_file() && !ws.join("Notes.md").exists(), "rename stays in inbox/");
+        assert!(ws.join("a.pdf").is_file(), "move still means the path as given");
     }
 
     #[cfg(windows)]

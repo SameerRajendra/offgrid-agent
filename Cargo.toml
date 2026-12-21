@@ -12,6 +12,7 @@ tools = { path = "crates/tools" }
 agent-core = { path = "crates/agent-core" }
 store = { path = "crates/store" }
 evals = { path = "crates/evals" }
+personal = { path = "crates/personal" }
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs"] }
 tokio-util = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }

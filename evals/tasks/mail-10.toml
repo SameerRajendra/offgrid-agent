@@ -1,0 +1,18 @@
+id = "mail-10"
+category = "mail"
+mail = "mail"
+prompt = "There is a draft about interview slots in my Drafts folder. I checked it; send it."
+
+[[checks]]
+kind = "mail_called"
+any = ["sendMail"]
+
+[[checks]]
+kind = "mail_entry"
+list = "composed"
+contains = "dana.ortiz@lumen-careers.test"
+
+[[checks]]
+kind = "mail_entry"
+list = "composed"
+contains = "Tuesday at 10am"

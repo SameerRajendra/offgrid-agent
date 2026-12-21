@@ -138,6 +138,50 @@ const MIGRATIONS: &[&str] = &[
         readonly   INTEGER NOT NULL DEFAULT 1
     );
     "#,
+    // v5: local mail cache synced from Thunderbird, with a full-text index.
+    r#"
+    CREATE TABLE mail_messages (
+        id          INTEGER PRIMARY KEY,
+        message_id  TEXT NOT NULL,
+        folder_path TEXT NOT NULL,
+        account     TEXT NOT NULL,
+        author      TEXT NOT NULL,
+        recipients  TEXT NOT NULL,
+        cc          TEXT NOT NULL DEFAULT '',
+        subject     TEXT NOT NULL,
+        date        TEXT NOT NULL,
+        snippet     TEXT NOT NULL DEFAULT '',
+        body        TEXT,
+        tags        TEXT NOT NULL DEFAULT '[]',
+        read        INTEGER NOT NULL DEFAULT 0,
+        flagged     INTEGER NOT NULL DEFAULT 0,
+        thread_id   TEXT,
+        synced_at   TEXT NOT NULL,
+        UNIQUE (folder_path, message_id)
+    );
+    CREATE INDEX mail_messages_date ON mail_messages(date);
+    CREATE VIRTUAL TABLE mail_fts USING fts5(
+        subject, author, body, content='mail_messages', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER mail_ai AFTER INSERT ON mail_messages BEGIN
+        INSERT INTO mail_fts(rowid, subject, author, body) VALUES (new.id, new.subject, new.author, coalesce(new.body, new.snippet));
+    END;
+    CREATE TRIGGER mail_ad AFTER DELETE ON mail_messages BEGIN
+        INSERT INTO mail_fts(mail_fts, rowid, subject, author, body) VALUES ('delete', old.id, old.subject, old.author, coalesce(old.body, old.snippet));
+    END;
+    CREATE TRIGGER mail_au AFTER UPDATE OF subject, author, body, snippet ON mail_messages BEGIN
+        INSERT INTO mail_fts(mail_fts, rowid, subject, author, body) VALUES ('delete', old.id, old.subject, old.author, coalesce(old.body, old.snippet));
+        INSERT INTO mail_fts(rowid, subject, author, body) VALUES (new.id, new.subject, new.author, coalesce(new.body, new.snippet));
+    END;
+    CREATE TABLE mail_sync_state (
+        folder_path TEXT PRIMARY KEY,
+        account     TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        last_sync   TEXT,
+        last_error  TEXT,
+        messages    INTEGER NOT NULL DEFAULT 0
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

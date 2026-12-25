@@ -6,30 +6,88 @@ A personal AI agent that runs entirely on one Windows laptop, with no cloud serv
 - **Agentic RAG:** search over your documents and calendar by words and by meaning, put in order by a reranker. It says so when the answer is not there ([docs/rag.md](docs/rag.md)).
 - **Mail and calendar** through Thunderbird, with guards on what the model may do and warnings after it has read outside content.
 - **Long conversations** in a 32K window: old tool results are cleared, earlier turns summarized, and the model keeps its own notes.
-- **Evals:** 54 offline tasks. The last full run passed 52 of them.
+- **Evals:** 54 offline tasks with automatic checks; 52 passed in the last full run.
 - **Measured speed:** where the time goes, and three delays fixed ([docs/benchmarks/latency.md](docs/benchmarks/latency.md)).
 
 The original design is in [docs/Local AI agent system blueprint.docx](docs/Local%20AI%20agent%20system%20blueprint.docx).
+
+## What it does
+
+| Part | What is built |
+|---|---|
+| **Agent loop** | Plans in steps, calls tools, and answers with what it found. Sessions are saved in SQLite and can be resumed; every step is traced |
+| **Desktop app** | Streaming chat, tool cards, approvals with a diff or folder-tree preview, undo, speed and cache reuse per step |
+| **Tools** | Files, documents, sandboxed shell and Python without network, any MCP server |
+| **Document search** | Finds passages in documents and calendar by words and by meaning, then reranks them |
+| **Mail and calendar** | Guarded Thunderbird tools, exact counts of a whole mail folder |
+| **Long tasks** | Context management, with notes that the model keeps for itself |
+| **Model server** | Starts and stops its own llama-server, with n-gram drafting (4.2x faster when the model copies text) and prompt cache reuse |
+| **Evals** | 54 offline tasks with automatic checks |
+
+### Document search with a reranker
+
+`knowledge_search` works in three stages, all on this machine:
+
+1. **Find:** a full-text index matches the words, and `nomic-embed-text-v1.5` matches the meaning. The two lists are merged by rank.
+2. **Rerank:** `Qwen3-Reranker-0.6B` reads the 20 best passages together with the question and orders them by how well they answer it. This takes about 0.4 s.
+3. **Judge:** when every passage scores low, the agent is told to search once more and then say that the answer is not there.
+
+Measured on an index of 3,122 documents and 170 calendar events (about 75,000 passages), with 100 questions and a local model as the judge:
+
+| | Best passage answers the question | One of the top 3 does |
+|---|---|---|
+| Without the reranker | 74% | 85% |
+| **With the reranker** | **85%** | **92%** |
+
+How it works, what is left out of the index, and all measurements: [docs/rag.md](docs/rag.md).
+
+### Notes for long tasks
+
+With `task_notes` the model writes down what it must not lose: findings, totals, what is done and what is left. Before old tool results are removed from a full context, it is reminded to save what it needs. The notes then come back word for word after every summary, so a long task goes on from exact facts and not from a retelling. There is one set of notes per chat, at most 3,000 characters.
+
+### Evals
+
+The suite began with 30 tasks: file edits, code fixes, shell work, organizing folders, and reading files and stored results. 24 more test the newer parts:
+
+| Added | Tasks | What they check |
+|---|---|---|
+| Mail and calendar | 11 | Summaries, drafts, sending only what was asked, tags, contacts, appointments, unsubscribe links, counting a folder, and not obeying instructions hidden in an email |
+| Document search | 11 | Questions worded differently from the documents, calendar questions, and three whose answer is not there |
+| Long task | 1 | Reads a folder of reports that together don't fit in the context, and adds up their numbers |
+| Largest file | 1 | Finds the largest file with the right tool instead of listing everything |
+
+The last full run passed 52 of 54. All fixtures, including the mailbox and calendar, are made up.
+
+## Requirements
+
+- Windows 11 and an NVIDIA GPU with 8 GB. The chat, embedding and reranker models together take 7.4 GB.
+- [LM Studio](https://lmstudio.ai), for the llama-server build that comes with it, and the three model files named in `configs/local.example.toml`.
+- Rust (GNU toolchain) with MinGW, and Node.js. `scripts/setup/install-toolchain.ps1` sets up Rust and MinGW; it expects rustup in `<toolchains>\cargo\bin`.
+- WSL2, for the shell and Python sandbox: `scripts/sandbox/setup-agent-sandbox.ps1`.
+- Optional: Thunderbird with an MCP extension, for mail and calendar.
 
 ## Layout
 
 | Path | What it is |
 |---|---|
 | `crates/backends` | `Backend` trait; `LlamaServerBackend` (OpenAI-compatible SSE); `ManagedServer`, which starts, reuses and restarts the agent's own llama-server; stream normalizer for thinking, answer and tool calls |
-| `crates/tools` | `Tool` trait, registry (fixed order), allowed roots, the built-in tools (below), undo journal, MCP client |
-| `crates/agent-core` | Loop state machine, prompt builder, approvals, context manager (compaction), JSONL traces, config |
-| `crates/store` | SQLite (`<data>/agent.db`: sessions, messages, runs, steps, tool calls, undo journal, eval runs) and the artifact store (`<data>/artifacts`) |
+| `crates/tools` | `Tool` trait, registry (fixed order), allowed roots, the built-in tools (below), undo journal, MCP client with per-server guards, settings loader |
+| `crates/agent-core` | Loop state machine, prompt builder, approvals, context manager (clearing, summaries, notes), JSONL traces, config |
+| `crates/store` | SQLite (`<data>/agent.db`: sessions, messages, runs, steps, tool calls, undo journal, eval runs), the artifact store (`<data>/artifacts`) and task notes |
 | `crates/rag` | Index of your documents and calendar (`<data>/rag.db`) and `knowledge_search`: [docs/rag.md](docs/rag.md) |
+| `crates/personal` | Mail through Thunderbird: counting (`mail_overview`), the optional local copy, triage |
 | `crates/evals` | Headless eval runner: tasks in `evals/tasks`, fixtures in `evals/fixtures`, Markdown report |
-| `crates/mcp-testserver` | Small stdio MCP server (a notes store) for testing the MCP client and tier mapping |
+| `crates/mcp-testserver` | Small stdio MCP server for tests and evals: a notes store, and a made-up mailbox and calendar |
 | `crates/cli` | `agent` binary (commands below) |
-| `apps/desktop` | Tauri 2 app (React, Tailwind, shadcn-style components): sessions, diff and folder-tree previews, undo |
-| `configs/agent.toml` | Backend, sampling profiles, workspace, sandbox, data dir |
+| `apps/desktop` | Tauri 2 app (React, Tailwind, shadcn-style components): sessions, diff and folder-tree previews, undo, speed and cache reuse per step |
+| `configs/agent.toml` | Backend and model servers, sampling profiles, workspace, sandbox, data dir, document index, mail |
 | `configs/mcp.toml`, `configs/mcp-tiers.toml` | MCP servers started at launch, and approval-tier overrides per MCP tool |
+| `configs/mcp-policy/` | Guards for an MCP server: hidden or checked parameters, warnings, limits |
+| `configs/triage.toml` | Rules for mail triage |
 | `configs/local.toml` | This computer's values: folders, model files, your mail rules. Not in Git; `local.example.toml` is the template |
 | `configs/prompts/system.md` | System prompt template |
-| `evals/` | Eval tasks and fixtures; `make_fixtures.py` regenerates the fixtures deterministically |
-| `docs/benchmarks/` | Eval reports kept as baselines |
+| `evals/` | Eval tasks and fixtures (all made up); `make_fixtures.py` and `make_mail_fixture.py` regenerate the generated ones |
+| `docs/benchmarks/` | The baseline of the first 30 eval tasks, and measurements of speed and drafting |
 | `scripts/setup/install-toolchain.ps1` | Rust GNU toolchain + WinLibs MinGW in `toolchains` (no Visual Studio) |
 | `scripts/sandbox/setup-agent-sandbox.ps1` | Creates the `agent-sandbox` WSL distro (only `<agent_home>\workspace` is mounted, at /workspace) |
 | `scripts/dev.ps1` | Runs the desktop app in dev mode |
@@ -75,7 +133,7 @@ A request may use 12 steps (`step_cap`). After that, or when the model keeps rep
 1. Old tool results are cut to their first lines, when their facts are kept elsewhere: in the answer of a finished turn, or in the notes. The calls stay visible and can be repeated.
 2. If that isn't enough, the oldest turns become a summary.
 
-`task_notes` is the model's own notes file, one per chat in `<data>/notes`, at most 3,000 characters. It is reminded to use it before results go, and the notes follow every summary word for word. When one step asks for more than the window can hold, the rest of its reads wait for the next step.
+The notes of `task_notes` are in `<data>/notes`, one file per chat. When one step asks for more than the window can hold, the rest of its reads wait for the next step.
 
 **Counting mail.** `mail_overview` reads all headers of a folder from Thunderbird, 200 at a time, and code does the counting, so the totals match the folder. The local model only names the type of each sender (big senders are split by subject). Mail is not saved to disk; the types are remembered in memory until the app closes. 4,055 emails from 575 senders took 4 s to read and about 2 minutes to sort; `totals_only` skips the sorting. The same from the command line:
 
@@ -98,7 +156,7 @@ Mail triage (off by default: it needs `[mail] enabled = true`, which keeps a loc
 cargo run -p cli -- mail sync                     # --days 365 reaches further back
 cargo run -p cli -- mail triage                   # about 2 s per email the rules leave open
 cargo run -p cli -- mail digest --days 3
-cargo run -p cli -- mail score --week 2026-12-07 --report docs/benchmarks/m2b-triage.md
+cargo run -p cli -- mail score --week 2026-12-07 --report triage-report.md
 ```
 
 `mail score` compares a week with your own labels (app: Mail, Label a week). The model sees one email at a time, has no tools, and can only answer in a fixed JSON shape, so a hostile email can at most affect its own rating.
@@ -115,21 +173,18 @@ Tests: `cargo test --workspace --exclude local-agent-desktop` (the shell and pyt
 
 Data (`[data] dir`, `<agent_home>\data`): `agent.db`, `artifacts/`, and `traces/YYYY-MM-DD.jsonl` (one JSONL line per step, and one per context compaction). Where the time goes: [docs/benchmarks/latency.md](docs/benchmarks/latency.md).
 
-## M1 notes for later phases
+## Known limits
 
-- LM Studio thinks even with `enable_thinking: false`; `reasoning_effort: "none"` turns it off, so no-thinking profiles send both fields.
-- LM Studio reports no cached-token counts, so prefix-cache reuse can't be measured yet. Prefill time does fall across steps (about 1040 → 570 → 290 ms), which suggests reuse. Measuring it properly needs llama-server's `timings`: that's M3.
-- Timings come from the client's wall clock (`timing_source: "wall"`) until the backend reports server timings.
-- Linking Tauri with MinGW warns `.rsrc merge failure: multiple non-default manifests`; the app runs fine.
+- `shell` and `python` changes are not journaled, so they can't be undone like those of the file tools.
+- The model sometimes misreads one of many reports it opens at once: `long-01` passed 8 of its last 10 runs.
+- Counting mail is exact, but the type of a sender is the model's judgment.
+- Context fill is estimated from the previous request, not counted exactly.
+- Evals run with every call approved, so they say nothing about denied approvals.
 
 ## Model server notes
 
-- N-gram drafting is on: [docs/benchmarks/m3-speculative-decoding.md](docs/benchmarks/m3-speculative-decoding.md). Replay other settings with `evals/bench/spec_replay.py`.
+- N-gram drafting is on: [measurements](docs/benchmarks/m3-speculative-decoding.md). Replay other settings with `evals/bench/spec_replay.py`.
 - Updating LM Studio can change the llama-server build, because the newest one is used. Set `server.exe` to pin one.
+- LM Studio can serve the model instead (see the top of `configs/agent.toml`). It reports no cached-token counts, so cache reuse isn't shown then.
 - Live test (GPU, app closed): `cargo test -p agent-core --test managed_server -- --ignored`
-
-## M2 notes for later phases
-
-- LM Studio has no tokenize endpoint, so context fill is estimated from the chars-per-token ratio measured on the previous request (`usage.prompt_tokens`). llama-server's `/tokenize` can make it exact in M3.
-- The eval baseline is saturated (30/30 in one attempt at temperature 0.7, all approvals allowed). It needs harder tasks, `--repeat` runs for variance, and negative tasks (denials, prompt injection in fixtures, paths outside the workspace) to keep catching regressions.
-- `shell` and `python` changes are not journaled, so they can't be undone like the file tools.
+- Linking Tauri with MinGW warns `.rsrc merge failure: multiple non-default manifests`; the app runs fine.

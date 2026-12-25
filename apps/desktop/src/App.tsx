@@ -207,7 +207,7 @@ export default function App() {
       <SessionList sessions={sessions} current={session?.session_id} busy={!!activeRun} onOpen={(id) => { setMailOpen(false); openSession(id); }} onNew={() => { setMailOpen(false); newSession(); }} onDelete={deleteSession} />
       <div className="flex min-w-0 flex-1 flex-col">
       <header className="flex items-center gap-4 border-b border-neutral-200 px-4 py-2 text-xs text-neutral-500 dark:border-neutral-800">
-        <span className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Local Agent</span>
+        <span className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Offgrid Agent</span>
         {status && (
           <>
             {status.server?.state === "starting" ? (

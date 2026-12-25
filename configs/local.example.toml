@@ -4,7 +4,7 @@
 # work the same way (${USERPROFILE}), and ${project} is the project's folder.
 
 # The agent's own folder: workspace, data, sandbox.
-agent_home = '${USERPROFILE}\local-agent'
+agent_home = '${USERPROFILE}\offgrid-agent'
 # Rust and MinGW, for the scripts.
 toolchains = '${USERPROFILE}\toolchains'
 

@@ -1,8 +1,15 @@
-# local-agent
+# offgrid-agent
 
-A single-user AI agent that runs fully offline on this laptop: Tauri 2 + React UI, a Rust agent core, and Qwen3.5-9B. The design is in [docs/Local AI agent system blueprint.docx](docs/Local%20AI%20agent%20system%20blueprint.docx).
+A personal AI agent that runs entirely on one Windows laptop, with no cloud service and no network access for its tools. It is an agent harness written in Rust with a Tauri 2 + React desktop app, and it runs Qwen3.5-9B on llama.cpp on an 8 GB GPU.
 
-**Status: M2 is done.** On top of the M1 skeleton: undoable file edits and folder organizing, document reading (PDF, Word, PowerPoint, Excel), a SQLite store with resumable sessions, context compaction, MCP tools and an offline eval suite. Baseline: 30/30 eval tasks pass ([docs/benchmarks/m2-baseline.md](docs/benchmarks/m2-baseline.md)).
+- **Tools with approvals:** files, documents, a sandboxed shell and Python, and any MCP server. Reading is free, writing shows a diff first, and risky actions always ask. File changes can be undone.
+- **Agentic RAG:** search over your documents and calendar by words and by meaning, put in order by a reranker. It says so when the answer is not there ([docs/rag.md](docs/rag.md)).
+- **Mail and calendar** through Thunderbird, with guards on what the model may do and warnings after it has read outside content.
+- **Long conversations** in a 32K window: old tool results are cleared, earlier turns summarized, and the model keeps its own notes.
+- **Evals:** 54 offline tasks. The last full run passed 52 of them.
+- **Measured speed:** where the time goes, and three delays fixed ([docs/benchmarks/latency.md](docs/benchmarks/latency.md)).
+
+The original design is in [docs/Local AI agent system blueprint.docx](docs/Local%20AI%20agent%20system%20blueprint.docx).
 
 ## Layout
 

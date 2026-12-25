@@ -1,4 +1,4 @@
-# Installs the build toolchain for local-agent without Visual Studio:
+# Installs the build toolchain for offgrid-agent without Visual Studio:
 #   - Rust stable, GNU target (x86_64-pc-windows-gnu), homes in `toolchains` (configs\local.toml)
 #   - WinLibs MinGW-w64 GCC (POSIX threads, MSVCRT runtime, matches the Rust gnu target)
 # Idempotent: safe to re-run.

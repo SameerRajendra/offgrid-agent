@@ -23,7 +23,7 @@ pub struct KnowledgeSearchArgs {
     /// "files" or "calendar". Leave out to search both.
     #[serde(default)]
     pub source: Option<String>,
-    /// Only files whose path contains this: a folder ("Stevens"), or a file name to search inside that one file ("lease.pdf").
+    /// Only files whose path contains this: a folder ("Taxes"), or a file name to search inside that one file ("lease.pdf").
     #[serde(default)]
     pub folder: Option<String>,
     /// First date, YYYY-MM-DD: of the event, or when the file was modified. For upcoming events give today; when the question names a month or a period, give its first day here and its last day in before.

@@ -1,4 +1,4 @@
-# local-agent configuration. Paths may be absolute or relative to this file.
+# offgrid-agent configuration. Paths may be absolute or relative to this file.
 # ${name} is a value of this computer, from local.toml (see local.example.toml).
 
 [backend]

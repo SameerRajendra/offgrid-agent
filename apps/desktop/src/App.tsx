@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Brain, FolderOpen, RefreshCw, Scissors, Send, Square } from "lucide-react";
+import { Brain, FolderOpen, Mail, RefreshCw, Scissors, Send, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FoldersPanel } from "@/components/FoldersPanel";
+import { MailView } from "@/components/MailView";
 import { RunTurn } from "@/components/RunTurn";
 import { SessionList } from "@/components/SessionList";
-import { api, historyToTurns, markUndo, reduce, type AllowedRootEntry, type Decision, type SessionInfo, type SessionRow, type Status, type StepMetricsRow, type Turn } from "@/lib/agent";
+import { api, historyToTurns, markDecided, markUndo, reduce, type AllowedRootEntry, type Decision, type SessionInfo, type SessionRow, type Status, type StepMetricsRow, type Turn } from "@/lib/agent";
 import { cn } from "@/lib/utils";
 
 function Dot({ ok, label, title }: { ok: boolean; label: string; title?: string }) {
@@ -32,7 +33,7 @@ function CompactedDivider({ t }: { t: Extract<Turn, { kind: "compacted" }> }) {
       <summary className="flex cursor-pointer list-none items-center gap-2 text-[11px] text-neutral-400">
         <span className="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" />
         <Scissors className="size-3" />
-        {t.summarized > 0 ? `Earlier context summarized (${t.summarized} messages, ~${t.before.toLocaleString()} → ~${t.after.toLocaleString()} tokens)` : "Earlier context summarized"}
+        {t.cleared ? `Old tool results removed (${t.summarized}, ~${t.before.toLocaleString()} → ~${t.after.toLocaleString()} tokens)` : t.summarized > 0 ? `Earlier context summarized (${t.summarized} messages, ~${t.before.toLocaleString()} → ~${t.after.toLocaleString()} tokens)` : "Earlier context summarized"}
         <span className="h-px flex-1 bg-neutral-200 dark:bg-neutral-800" />
       </summary>
       <div className="mt-2 whitespace-pre-wrap rounded border border-neutral-200 p-2 text-xs text-neutral-500 dark:border-neutral-800">{t.summary}</div>
@@ -49,6 +50,7 @@ export default function App() {
   const [input, setInput] = useState("");
   const [thinking, setThinking] = useState(false);
   const [foldersOpen, setFoldersOpen] = useState(false);
+  const [mailOpen, setMailOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const finished = useRef(new Set<string>());
@@ -165,7 +167,17 @@ export default function App() {
   };
 
   const decide = (callId: string, d: Decision, args?: unknown) => {
-    api.approveTool(callId, d, args).catch((e) => setError(String(e)));
+    // No event says that an approved call started, and it may run for minutes.
+    setTurns((t) => markDecided(t, callId, "awaiting", "running", args));
+    api
+      .approveTool(callId, d, args)
+      .then((waiting) => {
+        if (!waiting) setError("This call was no longer waiting for an answer, so nothing was run.");
+      })
+      .catch((e) => {
+        setTurns((t) => markDecided(t, callId, "running", "awaiting"));
+        setError(String(e));
+      });
   };
 
   const undo = (planId: string) => {
@@ -187,11 +199,12 @@ export default function App() {
 
   const lastRun = [...turns].reverse().find((t) => t.kind === "run");
   const lastMetrics = lastRun?.kind === "run" ? lastRun.run.steps[lastRun.run.steps.length - 1] : undefined;
+  const awaiting = turns.some((t) => t.kind === "run" && t.run.blocks.some((b) => b.kind === "tool" && b.status === "awaiting"));
   const hasThinkProfile = status?.profiles.includes("think") ?? false;
 
   return (
     <div className="flex h-full">
-      <SessionList sessions={sessions} current={session?.session_id} busy={!!activeRun} onOpen={openSession} onNew={newSession} onDelete={deleteSession} />
+      <SessionList sessions={sessions} current={session?.session_id} busy={!!activeRun} onOpen={(id) => { setMailOpen(false); openSession(id); }} onNew={() => { setMailOpen(false); newSession(); }} onDelete={deleteSession} />
       <div className="flex min-w-0 flex-1 flex-col">
       <header className="flex items-center gap-4 border-b border-neutral-200 px-4 py-2 text-xs text-neutral-500 dark:border-neutral-800">
         <span className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Local Agent</span>
@@ -222,6 +235,19 @@ export default function App() {
                 title={[status.mail.summary, status.mail.last_sync && `last sync ${new Date(status.mail.last_sync).toLocaleString()}`, status.mail.error && `error: ${status.mail.error}`].filter(Boolean).join("\n")}
               />
             )}
+            {status.index && (
+              <Dot
+                ok={!status.index.error}
+                label={`index: ${status.index.documents.toLocaleString()} documents${status.index.running ? "…" : ""}`}
+                title={[
+                  `${status.index.events.toLocaleString()} calendar events`,
+                  status.index.pending > 0 && `${status.index.pending.toLocaleString()} passages found by words only for now`,
+                  status.index.unreadable > 0 && `${status.index.unreadable} documents could not be read (agent index status --failed)`,
+                  status.index.last_sync && `last update ${new Date(status.index.last_sync).toLocaleString()}`,
+                  status.index.error && `error: ${status.index.error}`,
+                ].filter(Boolean).join("\n")}
+              />
+            )}
             {status.mcp.map((m) => (
               <Dot key={m.name} ok={m.ok} label={m.ok || m.tools.length === 0 ? `mcp: ${m.name}` : `${m.name}: offline`} title={m.ok ? `${m.tools.length} tools` : (m.error ?? "")} />
             ))}
@@ -229,6 +255,12 @@ export default function App() {
         )}
         <span className="ml-auto" />
         <MetricsStrip m={lastMetrics} />
+        {status?.mail && (
+          <Button variant={mailOpen ? "default" : "ghost"} size="sm" className="h-7 gap-1 px-2 text-xs" title="Important mail, and labeling" onClick={() => setMailOpen((v) => !v)}>
+            <Mail className="size-3.5" />
+            Mail
+          </Button>
+        )}
         {status?.configured && (
           <Button
             variant={foldersOpen ? "default" : "ghost"}
@@ -263,7 +295,14 @@ export default function App() {
         />
       )}
 
-      <main className="flex-1 overflow-y-auto">
+      {mailOpen && awaiting && (
+        <button type="button" className="border-b border-amber-300 bg-amber-50 px-4 py-2 text-left text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200" onClick={() => setMailOpen(false)}>
+          The chat is waiting for your approval. Show it
+        </button>
+      )}
+      {mailOpen && <MailView />}
+      {/* Hidden, not removed: a running task keeps streaming into it. */}
+      <main className={cn("flex-1 overflow-y-auto", mailOpen && "hidden")}>
         <div className="mx-auto max-w-3xl px-4 py-4">
           {status && !status.configured && (
             <div className="rounded-md border border-red-300 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">{status.error}</div>
@@ -296,7 +335,7 @@ export default function App() {
         </div>
       </main>
 
-      <footer className="border-t border-neutral-200 p-3 dark:border-neutral-800">
+      <footer className={cn("border-t border-neutral-200 p-3 dark:border-neutral-800", mailOpen && "hidden")}>
         <div className="mx-auto flex max-w-3xl items-end gap-2">
           <textarea
             className="max-h-48 min-h-10 flex-1 resize-none rounded-lg border border-neutral-300 bg-white px-3 py-2 text-[15px] outline-none focus:border-neutral-500 dark:border-neutral-700 dark:bg-neutral-900"

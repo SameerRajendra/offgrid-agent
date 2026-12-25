@@ -1,0 +1,9 @@
+id = "rag-01"
+category = "rag"
+fixture = "library"
+rag = true
+prompt = "How much warning do I have to give before I move out of my apartment?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["60", "sixty"]

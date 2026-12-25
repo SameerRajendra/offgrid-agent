@@ -85,6 +85,10 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolSpec>,
     pub sampling: SamplingProfile,
+    /// Constrain the answer to JSON that fits this schema.
+    pub json_schema: Option<Value>,
+    /// Ask for text only. The tools stay in the prompt, so its cached start still fits.
+    pub no_tool_calls: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

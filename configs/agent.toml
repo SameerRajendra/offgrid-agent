@@ -14,9 +14,14 @@ send_chat_template_kwargs = true
 # CUDA llama-server that comes with LM Studio. Log: <data>/logs/llama-server.log
 enabled = true
 model_path = '${models}\lmstudio-community\Qwen3.5-9B-GGUF\Qwen3.5-9B-Q4_K_M.gguf'
+# The model's own template, except that past turns stay as they were read when
+# thinking is off (docs/benchmarks/latency.md). Made for Qwen3.5: remove this line when model_path is another model.
+chat_template = "templates/qwen3.5.jinja"
 lmstudio_url = "http://127.0.0.1:1234"
 args = [
   "-ngl", "99", "-np", "1", "--jinja",
+  # The model runs from GPU memory; don't keep the 5 GB file in RAM as well.
+  "--no-mmap",
   # Drafts from repeated text (docs/benchmarks/m3-speculative-decoding.md).
   "--spec-type", "ngram-simple", "--spec-draft-n-max", "64",
   # Prompt cache kept in RAM, MiB (llama-server's default is 8192).
@@ -69,11 +74,56 @@ max_output_bytes = 65536
 [data]
 dir = '${agent_home}\data'
 
-[mail]
-# Local copy of recent mail, synced from Thunderbird (server "thunderbird" in
-# mcp.toml) with read-only calls. Every account's Inbox, plus these folders.
+[rag]
+# Index of your documents and calendar for knowledge_search (docs/rag.md),
+# in <data>/rag.db. Update it by hand with: agent index
 enabled = true
+roots = ['${USERPROFILE}', 'D:\']
+# Made-up documents for the evals, not yours.
+exclude = ['${project}\evals']
+sync_minutes = 30
+calendar_days_back = 365
+calendar_days_ahead = 365
+# The embedding model runs on its own llama-server, next to the chat model.
+base_url = "http://127.0.0.1:8082/v1"
+model = "nomic-embed-text-v1.5"
+
+[rag.server]
+model_path = '${USERPROFILE}\.lmstudio\.internal\bundled-models\nomic-ai\nomic-embed-text-v1.5-GGUF\nomic-embed-text-v1.5.Q4_K_M.gguf'
+args = [
+  "-ngl", "99", "--embeddings", "--pooling", "mean", "-np", "4", "-b", "2048", "-ub", "2048",
+  # Frees its GPU memory after 5 idle minutes.
+  "--sleep-idle-seconds", "300",
+  "--offline", "--no-ui", "--cors-origins", "localhost",
+]
+
+[rag.rerank]
+# A second small model reads the best candidates with the question and puts them
+# in order (docs/rag.md). enabled = false: faster, and less exact.
+enabled = true
+base_url = "http://127.0.0.1:8083/v1"
+model = "qwen3-reranker-0.6b"
+candidates = 20
+context_tokens = 2048
+weak = 0.5
+
+[rag.rerank.server]
+model_path = '${models}\ggml-org\Qwen3-Reranker-0.6B-Q8_0-GGUF\qwen3-reranker-0.6b-q8_0.gguf'
+args = [
+  # One passage at a time: as fast as four here, and 670 MB less GPU memory.
+  "-ngl", "99", "--reranking", "-np", "1", "-b", "2048", "-ub", "2048", "--cache-ram", "0",
+  # Frees its GPU memory after 5 idle minutes.
+  "--sleep-idle-seconds", "300",
+  "--offline", "--no-ui", "--cors-origins", "localhost",
+]
+
+[mail]
+# Off: the agent keeps no copy of your inbox; it reads Thunderbird
+# live. On: keeps a local copy of every Inbox plus these folders, which mail
+# triage (the app's Mail view) and mail_local_search need.
+enabled = false
 folders = []
 initial_days = 30   # first sync of a folder
 window_days = 14    # later syncs re-read this window (state changes, deletions)
 sync_minutes = 10
+triage = "triage.toml"

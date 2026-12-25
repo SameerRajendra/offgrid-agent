@@ -38,6 +38,7 @@ dependencies = [
  "chrono",
  "dunce",
  "futures",
+ "rag",
  "serde",
  "serde_json",
  "store",
@@ -594,6 +595,7 @@ dependencies = [
  "dunce",
  "evals",
  "personal",
+ "rag",
  "serde_json",
  "store",
  "tokio",
@@ -1123,6 +1125,8 @@ dependencies = [
  "anyhow",
  "chrono",
  "globset",
+ "personal",
+ "rag",
  "regex",
  "serde",
  "serde_json",
@@ -2228,8 +2232,10 @@ dependencies = [
  "agent-core",
  "anyhow",
  "backends",
+ "chrono",
  "dunce",
  "personal",
+ "rag",
  "serde",
  "serde_json",
  "store",
@@ -2830,13 +2836,20 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 name = "personal"
 version = "0.1.0"
 dependencies = [
+ "agent-core",
  "anyhow",
+ "async-trait",
+ "backends",
  "chrono",
+ "futures",
+ "regex",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "store",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "tools",
  "tracing",
@@ -3051,6 +3064,29 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "rag"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "backends",
+ "chrono",
+ "ignore",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tools",
+ "tracing",
+]
 
 [[package]]
 name = "rand"

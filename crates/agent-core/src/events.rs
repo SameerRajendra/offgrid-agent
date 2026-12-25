@@ -80,7 +80,10 @@ pub enum AgentEvent {
         duration_ms: u64,
     },
     /// The oldest turns were replaced by a summary.
-    ContextCompacted { run_id: String, summarized_messages: u32, tokens_before: u64, tokens_after: u64, summary: String },
+    /// `ms`: how long writing the summary took. After `RunFinished` when it was made between turns.
+    ContextCompacted { run_id: String, summarized_messages: u32, tokens_before: u64, tokens_after: u64, summary: String, ms: u64 },
+    /// Old tool results left the context; the calls and everything else stayed.
+    ToolResultsCleared { run_id: String, results: u32, tokens_before: u64, tokens_after: u64 },
     StepMetrics { run_id: String, step: u32, metrics: StepMetrics },
     RunFinished { run_id: String, status: RunStatus, steps: u32, total_tokens: u64, error: Option<String> },
 }

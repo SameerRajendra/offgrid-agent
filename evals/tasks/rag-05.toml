@@ -1,0 +1,9 @@
+id = "rag-05"
+category = "rag"
+fixture = "library"
+rag = true
+prompt = "A pipe burst in my kitchen. Am I insured for that, and how much do I pay myself?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["500"]

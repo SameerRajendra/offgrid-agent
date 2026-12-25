@@ -33,9 +33,11 @@ impl PromptBuilder {
     }
 
     /// Full message list for one request: prefix, then the session's turns as-is.
+    /// The date ends the system prompt: without it the model cannot tell what is
+    /// upcoming, and there it changes the prefix only once a day.
     pub fn build(&self, history: &[ChatMessage]) -> Vec<ChatMessage> {
         let mut msgs = Vec::with_capacity(history.len() + 1);
-        msgs.push(ChatMessage::system(self.system.clone()));
+        msgs.push(ChatMessage::system(format!("{}\n\nToday is {}.", self.system, chrono::Local::now().format("%A, %Y-%m-%d"))));
         msgs.extend_from_slice(history);
         msgs
     }

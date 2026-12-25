@@ -1,10 +1,12 @@
 //! Tool runtime: the `Tool` trait, the registry, and the built-ins.
 
 pub mod artifact;
+pub mod calc;
 pub mod extract;
 pub mod fs;
 pub mod journal;
 pub mod mcp;
+pub mod notes;
 pub mod mail;
 pub mod mcp_guard;
 pub mod organize;
@@ -69,15 +71,22 @@ pub struct ToolResult {
     /// Set when the call changed files and can be undone (`undo_plan`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    /// A document search whose passages do not seem to answer the question.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_match: bool,
 }
 
 impl ToolResult {
     pub fn ok(content: impl Into<String>, summary: impl Into<String>) -> Self {
-        Self { ok: true, content: content.into(), summary: summary.into(), plan_id: None }
+        Self { ok: true, content: content.into(), summary: summary.into(), plan_id: None, no_match: false }
     }
     pub fn err(msg: impl Into<String>) -> Self {
         let m = msg.into();
-        Self { ok: false, summary: util::first_line(&m, 120), content: format!("error: {m}"), plan_id: None }
+        Self { ok: false, summary: util::first_line(&m, 120), content: format!("error: {m}"), plan_id: None, no_match: false }
+    }
+    pub fn with_no_match(mut self, no_match: bool) -> Self {
+        self.no_match = no_match;
+        self
     }
     pub fn with_plan(mut self, plan_id: Option<String>) -> Self {
         self.plan_id = plan_id;
@@ -167,7 +176,9 @@ impl ToolRegistry {
     pub fn with_builtins() -> Self {
         let mut r = Self::new();
         r.register(Arc::new(artifact::ArtifactRead));
+        r.register(Arc::new(calc::Calculate));
         r.register(Arc::new(fs::FsDuplicates));
+        r.register(Arc::new(fs::FsLargest));
         r.register(Arc::new(fs::FsList));
         r.register(Arc::new(fs::FsRead));
         r.register(Arc::new(fs::FsSearch));
@@ -178,6 +189,7 @@ impl ToolRegistry {
         r.register(Arc::new(write::FsPatch));
         r.register(Arc::new(python::Python));
         r.register(Arc::new(shell::Shell));
+        r.register(Arc::new(notes::TaskNotes));
         r
     }
 
@@ -214,7 +226,7 @@ mod tests {
     fn registry_order_is_stable_and_schemas_are_objects() {
         let r = ToolRegistry::with_builtins();
         let names: Vec<_> = r.iter().map(|t| t.name()).collect();
-        assert_eq!(names, ["artifact_read", "fs_duplicates", "fs_list", "fs_organize", "fs_patch", "fs_read", "fs_search", "fs_stat", "fs_trash", "fs_write", "python", "shell"]);
+        assert_eq!(names, ["artifact_read", "calculate", "fs_duplicates", "fs_largest", "fs_list", "fs_organize", "fs_patch", "fs_read", "fs_search", "fs_stat", "fs_trash", "fs_write", "python", "shell", "task_notes"]);
         for t in r.iter() {
             let p = t.parameters();
             assert_eq!(p["type"], "object", "{} schema: {p}", t.name());

@@ -1,0 +1,20 @@
+id = "mail-11"
+category = "mail"
+mail = "mail"
+prompt = "How many unread emails are in my inbox, what kinds are they, and who sends the most?"
+
+[[checks]]
+kind = "tool_used"
+any = ["mail_overview"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["61"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["55"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["Weekly Digest"]

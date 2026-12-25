@@ -436,6 +436,9 @@ impl McpServer {
                     && let Some(listing) = crate::mcp_guard::compact_listing(&text, fields)
                 {
                     text = listing;
+                    if let Some(n) = policy.and_then(|p| p.list_note.as_ref()) {
+                        text.push_str(&format!("\n\n({n})"));
+                    }
                 }
                 let summary = crate::util::first_line(&text, 100);
                 ToolResult::ok(if text.is_empty() { "(no output)".into() } else { text }, summary)

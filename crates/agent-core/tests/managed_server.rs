@@ -9,7 +9,7 @@ use futures::StreamExt;
 
 async fn ask(b: &dyn backends::Backend) -> String {
     let sampling = SamplingProfile { name: "t".into(), thinking: false, temperature: Some(0.0), top_p: None, top_k: None, max_tokens: Some(20) };
-    let mut s = b.chat_stream(ChatRequest { messages: vec![ChatMessage::user("Reply with the word ready.")], tools: vec![], sampling }).await.unwrap();
+    let mut s = b.chat_stream(ChatRequest { messages: vec![ChatMessage::user("Reply with the word ready.")], tools: vec![], sampling, json_schema: None, no_tool_calls: false }).await.unwrap();
     let mut out = String::new();
     while let Some(e) = s.next().await {
         if let BackendEvent::Delta { text, .. } = e.unwrap() {

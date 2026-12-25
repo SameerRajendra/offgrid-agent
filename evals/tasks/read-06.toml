@@ -1,0 +1,16 @@
+id = "read-06"
+category = "read"
+fixture = "big"
+prompt = "Which file here takes up the most disk space, and how big is it?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["server.log"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["127.2", "127 KB", "130,272", "130272", "130 KB", "130.3"]
+
+[[checks]]
+kind = "tool_used"
+any = ["fs_largest"]

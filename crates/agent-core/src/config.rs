@@ -67,7 +67,7 @@ fn default_mcp() -> PathBuf {
 }
 
 fn default_compact() -> f64 {
-    0.75
+    0.85
 }
 
 fn default_step_cap() -> u32 {
@@ -112,6 +112,12 @@ pub struct AgentConfig {
     /// Background sync of the local mail cache (M2b).
     #[serde(default)]
     pub mail: tools::mail::MailConfig,
+    /// Index of documents and the calendar (docs/rag.md).
+    #[serde(default)]
+    pub rag: rag::RagConfig,
+    /// Opened from `rag` on load when it is enabled; shared by every clone of this config.
+    #[serde(skip)]
+    pub rag_service: Option<Arc<rag::RagService>>,
     /// File this config was loaded from.
     #[serde(skip)]
     pub source: PathBuf,
@@ -128,6 +134,14 @@ impl AgentConfig {
         if cfg.agent.mcp_config.is_relative() {
             cfg.agent.mcp_config = base.join(&cfg.agent.mcp_config);
         }
+        if cfg.mail.triage.is_relative() {
+            cfg.mail.triage = base.join(&cfg.mail.triage);
+        }
+        if let Some(t) = cfg.server.as_mut().and_then(|s| s.chat_template.as_mut())
+            && t.is_relative()
+        {
+            *t = base.join(&*t);
+        }
         for (name, p) in cfg.profiles.iter_mut() {
             p.name = name.clone();
         }
@@ -139,6 +153,13 @@ impl AgentConfig {
             let log = cfg.data.dir.join("logs").join("llama-server.log");
             Arc::new(ManagedServer::new(s, cfg.llama_server(), cfg.backend.context_tokens, log))
         });
+        if cfg.rag.enabled {
+            // Without its index the agent still works, so this is not fatal.
+            match rag::RagService::open(&cfg.rag, &cfg.data.dir) {
+                Ok(s) => cfg.rag_service = Some(Arc::new(s)),
+                Err(e) => tracing::warn!("the document index is unavailable: {e:#}"),
+            }
+        }
         Ok(cfg)
     }
 
@@ -429,6 +450,8 @@ mod tests {
             workspace: WorkspaceConfig { path: ws.clone(), extra_roots: vec![], allow_all_folders: false },
             sandbox: SandboxConfig::default(),
             data: DataConfig { dir: tmp.path().join("data") },
+            rag: Default::default(),
+            rag_service: None,
             mail: Default::default(),
             source: PathBuf::new(),
         };

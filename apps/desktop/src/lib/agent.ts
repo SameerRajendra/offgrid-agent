@@ -40,7 +40,8 @@ export type AgentEvent =
   | { type: "tool_call_started"; run_id: string; call_id: string; tool: string; args: unknown; risk: RiskTier; needs_approval: boolean }
   | { type: "tool_call_proposed"; run_id: string; call_id: string; tool: string; args: unknown; risk: RiskTier; preview: Preview | null; untrusted_input?: boolean }
   | { type: "tool_result"; run_id: string; call_id: string; tool: string; ok: boolean; summary: string; output: string; truncated: boolean; artifact: string | null; plan_id: string | null; duration_ms: number }
-  | { type: "context_compacted"; run_id: string; summarized_messages: number; tokens_before: number; tokens_after: number; summary: string }
+  | { type: "context_compacted"; run_id: string; summarized_messages: number; tokens_before: number; tokens_after: number; summary: string; ms: number }
+  | { type: "tool_results_cleared"; run_id: string; results: number; tokens_before: number; tokens_after: number }
   | { type: "step_metrics"; run_id: string; step: number; metrics: StepMetrics }
   | { type: "run_finished"; run_id: string; status: RunStatus; steps: number; total_tokens: number; error: string | null };
 
@@ -118,11 +119,78 @@ export interface McpServerStatus {
   error: string | null;
 }
 
+/** The document and calendar index behind knowledge_search. */
+export interface IndexStatus {
+  documents: number;
+  events: number;
+  /** Passages found by words only until they are embedded. */
+  pending: number;
+  unreadable: number;
+  running: boolean;
+  last_sync: string | null;
+  error: string | null;
+}
+
 export interface MailStatus {
   cached: number;
   last_sync: string | null;
   error: string | null;
   summary: string | null;
+}
+
+export interface TriagedMail {
+  message_id: string;
+  folder_path: string;
+  author: string;
+  subject: string;
+  date: string;
+  snippet: string;
+  read: boolean;
+  flagged: boolean;
+  rule: { verdict: "high" | "low" | ""; reason: string; important: boolean } | null;
+  model: { importance: "high" | "normal" | "low"; reason: string; action_needed: boolean; deadline: string | null } | null;
+  label: boolean | null;
+}
+
+export interface TriageStatus {
+  running: boolean;
+  pending: number;
+  error: string | null;
+}
+
+export interface MailDigest {
+  important: TriagedMail[];
+  total: number;
+  /** Not judged by the model yet. */
+  unsorted: number;
+  triage: TriageStatus;
+}
+
+export interface MailWeek {
+  /** YYYY-MM-DD */
+  monday: string;
+  messages: TriagedMail[];
+}
+
+export interface Score {
+  picked_right: number;
+  picked_wrong: number;
+  missed: number;
+  precision: number | null;
+  recall: number | null;
+  f1: number | null;
+}
+
+export interface WeekScore {
+  week: string;
+  messages: number;
+  labeled: number;
+  important: number;
+  unjudged: number;
+  rules: Score;
+  full: Score;
+  missed: TriagedMail[];
+  wrong: TriagedMail[];
 }
 
 export interface AllowedRootEntry {
@@ -149,6 +217,8 @@ export interface Status {
   mcp_connecting?: boolean;
   /** Background mail sync; null until it first runs. */
   mail?: MailStatus | null;
+  /** Null when the index is off. */
+  index?: IndexStatus | null;
   loaded_context?: number | null;
   context_tokens?: number;
   /** The llama-server the app runs itself; null with LM Studio. */
@@ -174,6 +244,13 @@ export const api = {
   removeAllowedRoot: (path: string) => invoke<AllowedRootEntry[]>("remove_allowed_root", { path }),
   setSandboxMount: (path: string, mode: "off" | "ro" | "rw") => invoke<AllowedRootEntry[]>("set_sandbox_mount", { path, mode }),
   pickFolder: () => invoke<string | null>("pick_folder"),
+  mailDigest: (days: number) => invoke<MailDigest>("mail_digest", { days }),
+  runTriage: () => invoke<void>("run_triage"),
+  mailWeek: (day: string) => invoke<MailWeek>("mail_week", { day }),
+  labelMail: (items: { folder_path: string; message_id: string }[], important: boolean | null) => invoke<void>("label_mail", { items, important }),
+  scoreWeek: (day: string) => invoke<WeekScore>("score_week", { day }),
+  openMail: (folderPath: string, messageId: string) => invoke<void>("open_mail", { folderPath, messageId }),
+  onTriageUpdated: (cb: () => void): Promise<UnlistenFn> => listen("triage-updated", () => cb()),
   onEvent: (cb: (e: AgentEvent) => void): Promise<UnlistenFn> => listen<AgentEvent>("agent-event", (e) => cb(e.payload)),
   onStatusUpdated: (cb: () => void): Promise<UnlistenFn> => listen("status-updated", () => cb()),
 };
@@ -225,7 +302,7 @@ export interface StepMetricsRow extends StepMetrics {
 export type Turn =
   | { kind: "user"; id: string; text: string }
   | { kind: "run"; run: RunView }
-  | { kind: "compacted"; id: string; summarized: number; before: number; after: number; summary: string };
+  | { kind: "compacted"; id: string; summarized: number; before: number; after: number; summary: string; cleared?: boolean };
 
 function updateRun(turns: Turn[], runId: string, f: (r: RunView) => RunView): Turn[] {
   const i = turns.findIndex((t) => t.kind === "run" && t.run.runId === runId);
@@ -262,10 +339,20 @@ export function reduce(turns: Turn[], e: AgentEvent): Turn[] {
       }));
     case "tool_call_proposed":
       return updateRun(turns, e.run_id, (r) => updateTool(r, e.call_id, (b) => ({ ...b, status: "awaiting", preview: e.preview, untrustedInput: e.untrusted_input ?? false })));
+    case "tool_results_cleared":
     case "context_compacted": {
       // The divider goes before the run that triggered it.
       const i = turns.findIndex((t) => t.kind === "run" && t.run.runId === e.run_id);
-      const divider: Turn = { kind: "compacted", id: `${e.run_id}-c${turns.length}`, summarized: e.summarized_messages, before: e.tokens_before, after: e.tokens_after, summary: e.summary };
+      const cleared = e.type === "tool_results_cleared";
+      const divider: Turn = {
+        kind: "compacted",
+        id: `${e.run_id}-c${turns.length}`,
+        summarized: cleared ? e.results : e.summarized_messages,
+        before: e.tokens_before,
+        after: e.tokens_after,
+        summary: cleared ? "Long results of earlier tool calls were removed to make room. The questions, answers, tool calls and notes stay, and the agent can call a tool again when it needs a result." : e.summary,
+        cleared,
+      };
       if (i < 0) return [...turns, divider];
       return [...turns.slice(0, i), divider, ...turns.slice(i)];
     }
@@ -298,6 +385,13 @@ export function reduce(turns: Turn[], e: AgentEvent): Turn[] {
         blocks: r.blocks.map((b) => (b.kind === "tool" && (b.status === "running" || b.status === "awaiting") ? { ...b, status: "error" } : b)),
       }));
   }
+}
+
+/** Moves a call's card between waiting for the user and running (only from `from`, so a result that came first stays). */
+export function markDecided(turns: Turn[], callId: string, from: ToolStatus, to: ToolStatus, args?: unknown): Turn[] {
+  return turns.map((t) =>
+    t.kind === "run" ? { kind: "run", run: updateTool(t.run, callId, (b) => (b.status === from ? { ...b, status: to, args: args ?? b.args } : b)) } : t,
+  );
 }
 
 /** Marks a tool card's plan as undone (or the undo as failed). */

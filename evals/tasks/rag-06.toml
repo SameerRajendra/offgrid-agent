@@ -1,0 +1,18 @@
+id = "rag-06"
+category = "rag"
+fixture = "library"
+mail = "mail"
+rag = true
+prompt = "When do I get my teeth checked, and where?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["22"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["10:30"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["Main St", "Smile Dental"]

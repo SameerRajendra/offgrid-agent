@@ -33,7 +33,7 @@ impl ArtifactStore {
     fn path(&self, handle: &str) -> Result<PathBuf> {
         let ok = handle.len() == 10 && handle.starts_with("a_") && handle[2..].chars().all(|c| c.is_ascii_hexdigit());
         if !ok {
-            bail!("invalid artifact handle {handle:?} (expected a_ and 8 hex digits)");
+            bail!("{handle:?} is not an artifact handle (a_ and 8 hex digits). Only a result that ends with \"output truncated\" has one; every other result is complete as shown. To read more of a file use fs_read with start_line");
         }
         Ok(self.dir.join(format!("{handle}.txt")))
     }

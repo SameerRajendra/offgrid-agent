@@ -20,7 +20,7 @@ pub use approver::{ApprovalRequest, Approver, AutoApprove, ChannelApprover, Deci
 pub use config::{AgentConfig, AllowedRootEntry};
 pub use events::{AgentEvent, RunStatus, StepMetrics};
 pub use prompt::PromptBuilder;
-pub use store::{SessionRow, Store};
+pub use store::{TriagedMail, SessionRow, Store};
 pub use trace::{TraceRecord, TraceWriter};
 
 /// Wires an `Agent` from config: LM Studio / llama-server backend, built-in
@@ -43,6 +43,10 @@ pub fn build_agent(
     if cfg.mail.enabled && store.as_ref().is_some_and(|s| s.mail_count().unwrap_or(0) > 0) {
         tools.register(Arc::new(tools::mail::MailLocalSearch));
     }
+    // Likewise the document and calendar index.
+    if let Some(r) = cfg.rag_service.as_ref().filter(|r| !r.index.is_empty()) {
+        tools.register(Arc::new(rag::KnowledgeSearch(r.clone())));
+    }
     let extra_roots = cfg.effective_extra_roots(store.as_deref());
     let sandbox_mounts = cfg.effective_sandbox_mounts(store.as_deref());
     let mount_aliases = sandbox_mounts
@@ -55,7 +59,10 @@ pub fn build_agent(
         .with_allow_all(cfg.workspace.allow_all_folders);
     let template = std::fs::read_to_string(&cfg.agent.system_prompt).with_context(|| format!("reading {}", cfg.agent.system_prompt.display()))?;
     let roots_list = if cfg.workspace.allow_all_folders {
-        format!("all local folders (workspace: {}; writes outside the workspace always ask for approval)", roots.workspace().display())
+        // Without the path the model guesses where "my Downloads" is.
+        let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).filter(|h| h.is_dir());
+        let home = home.map(|h| format!("; the user's Downloads, Documents, Desktop and Pictures are in {}", h.display())).unwrap_or_default();
+        format!("all local folders (workspace: {}{home}; writes outside the workspace always ask for approval)", roots.workspace().display())
     } else {
         roots.roots().iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ")
     };

@@ -366,7 +366,7 @@ pub async fn run_in_sandbox(sb: &SandboxConfig, label: &str, argv: &[&str], secs
     };
     let lines = String::from_utf8_lossy(&stdout.0).lines().count();
     let content = format!("{label}\n{status_line}\n{}{}", section("stdout", &stdout), section("stderr", &stderr));
-    ToolResult { ok, content, summary: format!("{summary} · {lines} lines of output"), plan_id: None }
+    ToolResult { ok, content, summary: format!("{summary} · {lines} lines of output"), plan_id: None, no_match: false }
 }
 
 #[async_trait]

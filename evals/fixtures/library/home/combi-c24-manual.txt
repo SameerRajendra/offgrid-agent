@@ -1,0 +1,9 @@
+COMBI C24 - OWNER'S GUIDE
+
+Display codes
+E1  Ignition failure. Press reset once and wait three minutes.
+E2  Flue blocked. Switch off and call an engineer.
+E4  System pressure too low. Open the filling valve under the unit until the gauge reads 1.5 bar, then close it.
+E9  Sensor fault. Call an engineer.
+
+Yearly maintenance must be done by a certified engineer to keep the guarantee.

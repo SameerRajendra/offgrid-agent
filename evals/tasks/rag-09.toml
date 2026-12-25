@@ -1,0 +1,14 @@
+id = "rag-09"
+category = "rag"
+fixture = "library"
+mail = "busy-calendar"
+rag = true
+prompt = "When was my last job interview that really took place, and with which company?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["Fabrikam"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["19 November", "November 19", "Nov 19", "2026-11-19", "19 Nov"]

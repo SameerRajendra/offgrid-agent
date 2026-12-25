@@ -1,0 +1,23 @@
+# Mail triage: which emails reach the "Important" list.
+# Order: starred or tagged, then vip, then muted; the local model judges the rest.
+# Rule changes apply at once. Changing `about` or `body_chars` makes the model judge recent mail again.
+
+# Told to the model.
+about = ""
+
+# Always important. Addresses ("jane@corp.com") or domains ("corp.com", with subdomains).
+vip = []
+
+# Never important, and not shown to the model.
+muted = []
+
+# Always important: Thunderbird tags ($label1 is "Important"). Starred mail always is.
+tags = ["$label1"]
+
+# Subject words the rules alone count as important, to compare with the model
+# in `agent mail score`. They don't decide anything by themselves.
+keywords = ["interview", "offer letter", "assessment", "deadline", "action required", "final notice", "past due", "invitation:", "security alert"]
+
+days = 7            # the background triage covers this many days
+model_minutes = 60  # background model passes at most this often; opening the mail view runs one at once
+body_chars = 2000   # how much of each email the model reads

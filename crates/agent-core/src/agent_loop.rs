@@ -5,12 +5,13 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use backends::{Backend, BackendEvent, Channel, ChatMessage, ChatRequest, SamplingProfile, Timings, ToolCall, Usage};
+use backends::{Backend, BackendEvent, Channel, ChatMessage, ChatRequest, Role, SamplingProfile, Timings, ToolCall, Usage};
 use chrono::Utc;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
+use tools::notes::TASK_NOTES;
 use tools::util::truncate_head_tail;
 use tools::{AllowedRoots, RiskTier, SandboxConfig, ToolCtx, ToolRegistry, ToolResult};
 
@@ -151,6 +152,40 @@ enum StepError {
     Backend(String),
 }
 
+/// Follows the last tool result of a run that must end now.
+const WRAP_UP_NOTE: &str = "\n\n[No more tool calls are possible for this request. Answer the user now from the results above. If the answer is not in them, say plainly that you did not find it, where you looked and what comes close; never guess. If work is unfinished, say what is done and what is not.]";
+
+/// Follows a document search that found nothing fitting. After the passages:
+/// stated before them, the model at times answered as if they fitted.
+const NO_MATCH_NOTE: &str = "\n\n[None of these passages seems to answer the question. Search once more with other words, or tell the user plainly that it is not in their documents. Do not give an answer that these passages do not state.]";
+const NO_MATCH_AGAIN_NOTE: &str = "\n\n[Again nothing here seems to answer the question. Tell the user plainly that it is not in their documents, and what comes close. Do not give an answer that these passages do not state.]";
+
+/// Follows a tool result when the context is filling up, before older results go.
+const NOTES_NOTE: &str = "\n\n[This conversation is getting long: older tool results will be removed soon. If more steps are needed, first save every finding, name and number you still need with task_notes, then go on.]";
+/// Share of the prompt budget at which that is said.
+const NOTES_RATIO: f64 = 0.55;
+/// Clearing old results must bring the prompt below this share of the budget;
+/// otherwise the oldest turns are summarized.
+const CLEARED_RATIO: f64 = 0.60;
+/// Above this share, further reads of the same step wait: together their results
+/// could be larger than the whole window, which the server refuses.
+const FULL_RATIO: f64 = 0.80;
+/// A summary must replace at least this share of the budget to be worth it.
+const MIN_SUMMARIZED: f64 = 0.10;
+
+/// Added to an answer that does not mention that the document searches failed.
+/// The search can be unsure of the right passage too, so it must not say "nothing".
+const UNSUPPORTED_NOTE: &str = "\n\n*Note: my document search found no clear match for this question, so check this answer against your documents before you rely on it.*";
+
+/// True when the answer itself says that something was not found. Only decides
+/// whether the note above would repeat it, so a missed wording does no harm.
+fn admits_not_found(answer: &str) -> bool {
+    let a = answer.to_lowercase().replace('\u{2019}', "'");
+    ["not find", "n't find", "not found", "n't locate", "n't see", "no information", "no mention", "no record", "not in your", "n't in your", "not contain", "n't contain", "n't have any", "not have any", "not stored", "not mention", "n't mention", "not specify", "n't specify"]
+        .iter()
+        .any(|p| a.contains(p))
+}
+
 struct Run<'a> {
     run_id: String,
     session_id: String,
@@ -202,6 +237,18 @@ impl Agent {
         }
     }
 
+    /// The context settings, lowered to the window the server actually loaded.
+    async fn run_context(&self) -> ContextSettings {
+        let mut context = self.settings.context.clone();
+        if let Some(loaded) = self.backend.loaded_context().await
+            && loaded < context.context_tokens
+        {
+            tracing::warn!(loaded, configured = context.context_tokens, "the model is loaded with a smaller context than configured; compacting within the loaded window");
+            context.context_tokens = loaded;
+        }
+        context
+    }
+
     /// Runs one user turn to completion. Appends the user turn, assistant turns
     /// and tool results to `session.history`.
     pub async fn run(&self, session: &mut Session, user_text: &str, events: &UnboundedSender<AgentEvent>, cancel: CancellationToken) -> RunSummary {
@@ -210,13 +257,7 @@ impl Agent {
 
     /// Like [`Agent::run`], with a run id chosen by the caller (so it can cancel by id).
     pub async fn run_with_id(&self, run_id: String, session: &mut Session, user_text: &str, events: &UnboundedSender<AgentEvent>, cancel: CancellationToken) -> RunSummary {
-        let mut context = self.settings.context.clone();
-        if let Some(loaded) = self.backend.loaded_context().await
-            && loaded < context.context_tokens
-        {
-            tracing::warn!(loaded, configured = context.context_tokens, "the model is loaded with a smaller context than configured; compacting within the loaded window");
-            context.context_tokens = loaded;
-        }
+        let context = self.run_context().await;
         let mut run = Run { run_id, session_id: session.id.clone(), events, state: LoopState::Idle, untrusted_seen: Arc::default(), context };
         run.emit(AgentEvent::RunStarted { run_id: run.run_id.clone(), session_id: run.session_id.clone() });
         let profile = self.settings.profile.name.clone();
@@ -240,24 +281,33 @@ impl Agent {
         let mut denied: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut last_answer = String::new();
         // Steps in a row whose every call was a refused exact repeat: a model
-        // stuck in a loop. The third one ends the run instead of using up the cap.
+        // stuck in a loop. The third one ends the search instead of using up the cap.
         let mut stuck_steps = 0u32;
+        // Set when the steps are used up or the model is stuck: one more step,
+        // without tool calls, so the user gets an answer and not silence.
+        let mut wrap_up = false;
+        // Document searches that found nothing fitting, since the last tool
+        // result that could hold an answer.
+        let mut no_match = 0u32;
+        // The reminder to write notes was given since the context was last shortened.
+        let mut reminded = false;
         let request: String = user_text.chars().take(200).collect();
         let (status, error) = loop {
             if cancel.is_cancelled() {
                 break (RunStatus::Cancelled, None);
             }
-            if steps >= self.settings.step_cap {
-                break (RunStatus::StepCap, Some(format!("stopped after {steps} steps (step cap)")));
-            }
             steps += 1;
             run.to(LoopState::Generating);
             run.emit(AgentEvent::StepStarted { run_id: run.run_id.clone(), step: steps });
 
-            self.maybe_compact(session, &run, &cancel).await;
+            if self.maybe_compact(session, &run, steps, false, &cancel).await {
+                // The results are gone, so the same calls may be made again.
+                seen_reads.clear();
+                reminded = false;
+            }
             let messages = self.prompt.build(&session.history);
             let sent_chars = context::request_chars(&messages, self.prompt.tools());
-            let req = ChatRequest { messages, tools: self.prompt.tools().to_vec(), sampling: self.settings.profile.clone() };
+            let req = ChatRequest { messages, tools: self.prompt.tools().to_vec(), sampling: self.settings.profile.clone(), json_schema: None, no_tool_calls: wrap_up };
             let out = match self.generate(req, &run, &cancel).await {
                 Ok(o) => o,
                 Err(StepError::Cancelled) => {
@@ -282,6 +332,40 @@ impl Agent {
                 answer = out.thinking.trim().to_string();
                 run.emit(AgentEvent::TokenDelta { run_id: run.run_id.clone(), channel: Channel::Answer, text: answer.clone() });
             }
+            if wrap_up {
+                // A call written anyway is not run and not shown to later turns. Text
+                // before it ("let me read the last one") announces it: no answer either.
+                let lead = answer.split("<tool_call").next().unwrap_or("").trim().to_string();
+                let called = !out.calls.is_empty() || lead.len() < answer.len();
+                answer = lead;
+                if called || answer.is_empty() {
+                    let (text, tokens) = self.answer_without_tools(session, &run, &cancel).await;
+                    if !text.is_empty() {
+                        answer = text;
+                    }
+                    total_tokens += tokens;
+                    if cancel.is_cancelled() {
+                        break (RunStatus::Cancelled, None);
+                    }
+                }
+            }
+            if (wrap_up || out.calls.is_empty()) && !answer.is_empty() && no_match > 0 && !admits_not_found(&answer) {
+                answer.push_str(UNSUPPORTED_NOTE);
+                run.emit(AgentEvent::TokenDelta { run_id: run.run_id.clone(), channel: Channel::Answer, text: UNSUPPORTED_NOTE.into() });
+            }
+            if wrap_up {
+                let error = answer.is_empty().then(|| format!("stopped after {} steps without an answer", steps - 1));
+                last_answer = if error.is_some() {
+                    let sorry = "I stopped before I found an answer. Tell me which file or folder to look in, or send \"continue\" and I will keep looking.".to_string();
+                    run.emit(AgentEvent::TokenDelta { run_id: run.run_id.clone(), channel: Channel::Answer, text: sorry.clone() });
+                    sorry
+                } else {
+                    answer
+                };
+                self.push(session, ChatMessage::assistant(Some(last_answer.clone()), vec![]));
+                self.write_trace(&run, steps, &out.timings, None, 0, "wrap_up");
+                break (RunStatus::StepCap, error);
+            }
             self.push(session, ChatMessage::assistant((!answer.is_empty()).then(|| answer.clone()), out.calls.clone()));
             if out.calls.is_empty() {
                 last_answer = answer;
@@ -294,7 +378,7 @@ impl Agent {
             let mut tool_ms = 0u64;
             let mut cancelled = false;
             let mut all_repeats = true;
-            for call in &out.calls {
+            for (i, call) in out.calls.iter().enumerate() {
                 run.to(LoopState::ToolCallParsed);
                 // `ms` is execution time only; time spent waiting for approval is excluded.
                 let key = format!("{}\u{0}{}", call.name, call.args);
@@ -319,6 +403,21 @@ impl Agent {
                         risk: Some(RiskTier::Read),
                         args: call.args.clone(),
                     },
+                    // Only reads: a change was asked for and has a short result.
+                    _ if i > 0
+                        && call.name != TASK_NOTES
+                        && self.tools.get(&call.name).is_some_and(|t| t.risk() == RiskTier::Read)
+                        && self.share_used(session, 0, &run) > FULL_RATIO =>
+                    {
+                        all_repeats = false;
+                        CallOutcome {
+                            result: ToolResult::err("not run: the results above already fill this conversation. First save every finding you need from them with task_notes, then make this call again."),
+                            ms: 0,
+                            decision: CallDecision::Refused,
+                            risk: Some(RiskTier::Read),
+                            args: call.args.clone(),
+                        }
+                    }
                     _ => {
                         all_repeats = false;
                         self.handle_call(call, &mut run, session.auto_approve_writes, &cancel).await
@@ -343,7 +442,32 @@ impl Agent {
                 if let Some(h) = &artifact {
                     body.push_str(&format!("\n[output truncated; full text: artifact {h}, read more with artifact_read]"));
                 }
-                self.push(session, ChatMessage::tool(&call.id, wrap_tool_output(&call.name, &call.id, result.ok, artifact.as_deref(), &body)));
+                let mut wrapped = wrap_tool_output(&call.name, &call.id, result.ok, artifact.as_deref(), &body);
+                if result.no_match {
+                    no_match += 1;
+                } else if result.ok && !matches!(call.name.as_str(), "fs_list" | "fs_search" | "fs_stat" | "calculate" | TASK_NOTES) {
+                    no_match = 0;
+                }
+                if i + 1 == out.calls.len() {
+                    wrap_up = steps >= self.settings.step_cap || (all_repeats && stuck_steps >= 2);
+                    if wrap_up {
+                        // Outside the tags: this is from the agent, not from the tool. In the
+                        // stored history too, so the server's cached prompt stays valid.
+                        wrapped.push_str(WRAP_UP_NOTE);
+                    }
+                }
+                if result.no_match && !wrap_up {
+                    wrapped.push_str(if no_match > 1 { NO_MATCH_AGAIN_NOTE } else { NO_MATCH_NOTE });
+                }
+                if call.name == TASK_NOTES && result.ok {
+                    reminded = true;
+                } else if i + 1 == out.calls.len() && !wrap_up && !reminded && steps > 1 && self.tools.get(TASK_NOTES).is_some() && self.store.is_some() {
+                    if self.share_used(session, wrapped.len(), &run) > NOTES_RATIO {
+                        reminded = true;
+                        wrapped.push_str(NOTES_NOTE);
+                    }
+                }
+                self.push(session, ChatMessage::tool(&call.id, wrapped));
                 self.store_do("recording tool call", |st| {
                     st.insert_tool_call(&ToolCallRow {
                         run_id: run.run_id.clone(),
@@ -385,9 +509,6 @@ impl Agent {
                 break (RunStatus::Cancelled, None);
             }
             stuck_steps = if all_repeats { stuck_steps + 1 } else { 0 };
-            if stuck_steps >= 3 {
-                break (RunStatus::Error, Some("stopped: the model kept repeating the same call. Try rephrasing the request.".to_string()));
-            }
         };
 
         run.to(match status {
@@ -401,14 +522,48 @@ impl Agent {
         RunSummary { run_id: run.run_id, status, steps, total_tokens, answer: last_answer, error }
     }
 
-    /// Compacts the oldest turns when the next request would pass the threshold.
-    async fn maybe_compact(&self, session: &mut Session, run: &Run<'_>, cancel: &CancellationToken) {
+    /// Compacts between turns, while the user reads the answer, so that the next
+    /// question does not have to wait for it. Call it after the run `after`; cancel
+    /// it when a message arrives, which leaves the history as it was.
+    pub async fn compact_idle(&self, session: &mut Session, after: &RunSummary, events: &UnboundedSender<AgentEvent>, cancel: &CancellationToken) {
+        if !matches!(after.status, RunStatus::Done | RunStatus::StepCap) || cancel.is_cancelled() {
+            return;
+        }
+        let context = self.run_context().await;
+        let run = Run { run_id: after.run_id.clone(), session_id: session.id.clone(), events, state: LoopState::Idle, untrusted_seen: Arc::default(), context };
+        if !self.maybe_compact(session, &run, after.steps, true, cancel).await {
+            return;
+        }
+        // Have the server read the shortened history now too. Up to the last answer:
+        // a request that ends with one asks the server to continue writing it.
+        let end = session.history.iter().rposition(|m| m.role != Role::Assistant).map_or(0, |i| i + 1);
+        let sampling = SamplingProfile { max_tokens: Some(1), ..self.settings.profile.clone() };
+        let req = ChatRequest { messages: self.prompt.build(&session.history[..end]), tools: self.prompt.tools().to_vec(), sampling, json_schema: None, no_tool_calls: false };
+        let read = async {
+            let mut stream = self.backend.chat_stream(req).await?;
+            while let Some(e) = stream.next().await {
+                e?;
+            }
+            Ok::<_, backends::BackendError>(())
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            r = read => if let Err(e) = r {
+                tracing::debug!(run = %run.run_id, "reading the compacted history ahead failed: {e}");
+            }
+        }
+    }
+
+    /// Compacts the oldest turns when the next request would pass the threshold;
+    /// `idle`: between turns, at a lower one. True when it did.
+    async fn maybe_compact(&self, session: &mut Session, run: &Run<'_>, step: u32, idle: bool, cancel: &CancellationToken) -> bool {
         let cs = &run.context;
+        let ratio = if idle { cs.idle_ratio } else { cs.compact_ratio };
         let budget = cs.budget(self.settings.profile.max_tokens);
         let chars = context::request_chars(&self.prompt.build(&session.history), self.prompt.tools());
         let before = context::estimate_tokens(chars, session.calibration);
-        if (before as f64) <= cs.compact_ratio * budget as f64 {
-            return;
+        if (before as f64) <= ratio * budget as f64 {
+            return false;
         }
         let cpt = session.calibration.map_or(context::DEFAULT_CHARS_PER_TOKEN, |c| c.chars_per_token());
         // The fixed prefix (system prompt and tool schemas) is always sent; size the
@@ -418,20 +573,74 @@ impl Agent {
         let keep_chars = (cs.keep_ratio * room_chars as f64) as usize;
         let Some(cut) = context::choose_cut(&session.history, keep_chars) else {
             tracing::warn!(run = %run.run_id, before, budget, "context is over the threshold but nothing can be compacted");
-            return;
+            return false;
         };
-        match context::summarize(&*self.backend, &session.history[..cut], cancel).await {
-            Ok(summary) => {
-                session.history = context::compacted_history(&session.history, cut, &summary);
-                let after = context::estimate_tokens(context::request_chars(&self.prompt.build(&session.history), self.prompt.tools()), session.calibration);
-                self.store_do("saving compacted history", |st| {
-                    let msgs: Vec<_> = session.history.iter().map(|m| serde_json::to_value(m).unwrap_or_default()).collect();
-                    st.replace_messages(&session.id, &msgs)
-                });
-                tracing::info!(run = %run.run_id, cut, before, after, "compacted context");
-                run.emit(AgentEvent::ContextCompacted { run_id: run.run_id.clone(), summarized_messages: cut as u32, tokens_before: before, tokens_after: after, summary });
+        // When one step's results fill the window, almost nothing is left to
+        // summarize: losing the little there is (a file list) only does harm.
+        let old = context::request_chars(&session.history[..cut], &[]) as f64 / cpt;
+        if old < MIN_SUMMARIZED * budget as f64 && before <= budget {
+            return false;
+        }
+        if let Some((history, results)) = context::clear_old_results(&session.history, cut) {
+            let after = context::estimate_tokens(context::request_chars(&self.prompt.build(&history), self.prompt.tools()), session.calibration);
+            if after as f64 <= CLEARED_RATIO * budget as f64 && !cancel.is_cancelled() {
+                session.history = history;
+                self.save_history(session);
+                tracing::info!(run = %run.run_id, results, before, after, "cleared old tool results");
+                run.emit(AgentEvent::ToolResultsCleared { run_id: run.run_id.clone(), results, tokens_before: before, tokens_after: after });
+                return true;
             }
-            Err(e) => tracing::warn!(run = %run.run_id, "compaction failed: {e}"),
+        }
+        let notes = self.store.as_ref().and_then(|st| st.notes(&session.id).ok()).unwrap_or_default();
+        let started = Instant::now();
+        match context::summarize(&*self.backend, &session.history[..cut], (budget as f64 * cpt * 0.7) as usize, cancel).await {
+            Ok((summary, timings)) => {
+                let ms = started.elapsed().as_millis() as u64;
+                let summary = context::with_notes(&summary, &notes);
+                session.history = context::compacted_history(&session.history, cut, &summary, idle);
+                let after = context::estimate_tokens(context::request_chars(&self.prompt.build(&session.history), self.prompt.tools()), session.calibration);
+                self.save_history(session);
+                tracing::info!(run = %run.run_id, cut, before, after, ms, "compacted context");
+                if let Some(tw) = &self.trace {
+                    tw.write(&self.trace_record(run, step, &timings, None, 0, if idle { "compacted_idle" } else { "compacted" }));
+                }
+                run.emit(AgentEvent::ContextCompacted { run_id: run.run_id.clone(), summarized_messages: cut as u32, tokens_before: before, tokens_after: after, summary, ms });
+                true
+            }
+            Err(_) if cancel.is_cancelled() => false,
+            Err(e) => {
+                tracing::warn!(run = %run.run_id, "compaction failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// How much of the prompt budget the history takes, with `extra` characters more.
+    fn share_used(&self, session: &Session, extra: usize, run: &Run<'_>) -> f64 {
+        let chars = context::request_chars(&self.prompt.build(&session.history), self.prompt.tools()) + extra;
+        context::estimate_tokens(chars, session.calibration) as f64 / run.context.budget(self.settings.profile.max_tokens) as f64
+    }
+
+    fn save_history(&self, session: &Session) {
+        self.store_do("saving compacted history", |st| {
+            let msgs: Vec<_> = session.history.iter().map(|m| serde_json::to_value(m).unwrap_or_default()).collect();
+            st.replace_messages(&session.id, &msgs)
+        });
+    }
+
+    /// The final answer when the model wrote a tool call in its place: asked
+    /// again in a prompt that has no tools at all. Empty when that fails too.
+    async fn answer_without_tools(&self, session: &Session, run: &Run<'_>, cancel: &CancellationToken) -> (String, u64) {
+        let cpt = session.calibration.map_or(context::DEFAULT_CHARS_PER_TOKEN, |c| c.chars_per_token());
+        // Some reserve: the measured ratio is of other text than this.
+        let room = (run.context.budget(self.settings.profile.max_tokens) as f64 * cpt * 0.7) as usize;
+        match self.generate(context::answer_request(&session.history, room, &self.settings.profile), run, cancel).await {
+            Ok(o) => (o.answer.split("<tool_call").next().unwrap_or("").trim().to_string(), o.usage.prompt_tokens + o.usage.completion_tokens),
+            Err(StepError::Cancelled) => (String::new(), 0),
+            Err(StepError::Backend(e)) => {
+                tracing::warn!(run = %run.run_id, "the final answer failed: {e}");
+                (String::new(), 0)
+            }
         }
     }
 
@@ -586,7 +795,15 @@ impl Agent {
     }
 
     fn write_trace(&self, run: &Run<'_>, step: u32, t: &Timings, tool: Option<String>, tool_ms: u64, outcome: &str) {
-        let rec = TraceRecord {
+        let rec = self.trace_record(run, step, t, tool, tool_ms, outcome);
+        if let Some(tw) = &self.trace {
+            tw.write(&rec);
+        }
+        self.store_do("recording step", |st| st.insert_step(&StepRow::from(&rec)));
+    }
+
+    fn trace_record(&self, run: &Run<'_>, step: u32, t: &Timings, tool: Option<String>, tool_ms: u64, outcome: &str) -> TraceRecord {
+        TraceRecord {
             ts: Utc::now(),
             run_id: run.run_id.clone(),
             session_id: run.session_id.clone(),
@@ -605,11 +822,7 @@ impl Agent {
             tool,
             tool_ms,
             outcome: outcome.to_string(),
-        };
-        if let Some(tw) = &self.trace {
-            tw.write(&rec);
         }
-        self.store_do("recording step", |st| st.insert_step(&StepRow::from(&rec)));
     }
 }
 
@@ -824,7 +1037,159 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let r = f.agent.run(&mut Session::new(), "loop", &tx, CancellationToken::new()).await;
         assert_eq!(r.status, RunStatus::StepCap);
-        assert_eq!(r.steps, 3);
+        // Three working steps and the answer step. The call written there is not run;
+        // the plain request that follows brings no answer either, and the user
+        // still gets a message.
+        assert_eq!(r.steps, 4);
+        assert!(r.answer.contains("stopped before I found") && r.error.is_some(), "{r:?}");
+        let reqs = f.mock.requests.lock().unwrap();
+        assert_eq!(reqs.iter().map(|r| r.no_tool_calls).collect::<Vec<_>>(), [false, false, false, true, false]);
+        assert!(reqs[4].tools.is_empty());
+        assert_eq!(reqs[3].tools, reqs[0].tools, "the cached start of the prompt must not change");
+    }
+
+    /// A document search that finds nothing fitting.
+    struct Library;
+    #[async_trait]
+    impl Tool for Library {
+        fn name(&self) -> &'static str {
+            "library"
+        }
+        fn description(&self) -> &'static str {
+            "test"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        fn risk(&self) -> RiskTier {
+            RiskTier::Read
+        }
+        async fn execute(&self, _args: Value, _ctx: &ToolCtx) -> ToolResult {
+            ToolResult::ok("[1] car-policy.md", "1 passage").with_no_match(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_fitting_passage_is_marked() {
+        let search = |id: &str| call(id, "library", json!({"query": id}));
+        let run = |steps: Vec<Vec<BackendEvent>>| async move {
+            let f = fixture(Mock::new(steps), Arc::new(DenyAll), Some(Arc::new(Library)), 8);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut s = Session::new();
+            let r = f.agent.run(&mut s, "what does my pet insurance cover?", &tx, CancellationToken::new()).await;
+            let shown: String = drain(&mut rx).into_iter().filter_map(|e| if let AgentEvent::TokenDelta { text, .. } = e { Some(text) } else { None }).collect();
+            assert_eq!(s.history.last().unwrap().content.as_deref(), Some(r.answer.as_str()));
+            (r.answer, shown, s)
+        };
+        // Invented: marked in the answer, on screen and in the history.
+        let (a, shown, s) = run(vec![vec![search("a"), done()], vec![search("b"), done()], vec![answer("It covers vets."), done()]]).await;
+        assert!(a.starts_with("It covers vets.") && a.ends_with(UNSUPPORTED_NOTE) && shown.ends_with(UNSUPPORTED_NOTE), "{a}");
+        assert!(s.history[2].content.as_deref().unwrap().ends_with(NO_MATCH_NOTE));
+        assert!(s.history[4].content.as_deref().unwrap().ends_with(NO_MATCH_AGAIN_NOTE));
+        // It says so itself: nothing to add.
+        let (a, ..) = run(vec![vec![search("a"), done()], vec![answer("I couldn\u{2019}t find a pet policy."), done()]]).await;
+        assert!(!a.contains("Note:"), "{a}");
+        // A listing is no source, a file that was read is.
+        let (a, ..) = run(vec![vec![search("a"), done()], vec![call("l", "fs_list", json!({})), done()], vec![answer("It covers vets."), done()]]).await;
+        assert!(a.ends_with(UNSUPPORTED_NOTE), "{a}");
+        let (a, ..) = run(vec![vec![search("a"), done()], vec![call("r", "fs_read", json!({"path":"README.md"})), done()], vec![answer("It prints hello."), done()]]).await;
+        assert_eq!(a, "It prints hello.");
+    }
+
+    #[tokio::test]
+    async fn the_step_after_the_cap_answers() {
+        let mock = Mock::new(vec![
+            vec![call("c1", "fs_list", json!({})), done()],
+            vec![call("c2", "fs_read", json!({"path":"README.md"})), call("c3", "fs_search", json!({"content":"car lease"})), done()],
+            vec![answer("I did not find a car lease."), done()],
+        ]);
+        let f = fixture(mock, Arc::new(DenyAll), None, 2);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "when does my car lease end?", &tx, CancellationToken::new()).await;
+        assert_eq!((r.status, r.steps, r.error), (RunStatus::StepCap, 3, None));
+        assert_eq!(r.answer, "I did not find a car lease.");
+        // Only the last result carries the note, after its closing tag.
+        let noted: Vec<_> = s.history.iter().filter(|m| m.content.as_deref().is_some_and(|c| c.contains("</tool_output>\n\n[No more tool calls"))).collect();
+        assert_eq!(noted.len(), 1);
+        assert_eq!(noted[0].tool_call_id.as_deref(), Some("c3"));
+        assert_eq!(s.history.last().unwrap().content.as_deref(), Some("I did not find a car lease."));
+        assert_eq!(trace_lines(&f.traces).last().unwrap()["outcome"], "wrap_up");
+    }
+
+    #[tokio::test]
+    async fn a_call_in_place_of_the_answer_is_asked_again_without_tools() {
+        let mock = Mock::new(vec![
+            vec![call("c1", "fs_read", json!({"path":"README.md"})), done()],
+            vec![answer("Let me look once more.\n<tool_call>\n{\"name\": \"fs_list\"}"), done()],
+            vec![answer("It prints hello."), done()],
+        ]);
+        let f = fixture(mock, Arc::new(DenyAll), None, 1);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "what does it print?", &tx, CancellationToken::new()).await;
+        assert_eq!((r.status, r.answer.as_str(), r.error), (RunStatus::StepCap, "It prints hello.", None));
+        assert_eq!(s.history.last().unwrap().content.as_deref(), Some("It prints hello."));
+        let reqs = f.mock.requests.lock().unwrap();
+        assert!(reqs[2].tools.is_empty() && reqs[2].messages[1].content.as_deref().unwrap().ends_with("what does it print?"));
+    }
+
+    #[tokio::test]
+    async fn notes_let_old_results_go_without_a_summary() {
+        let mock = Mock::new(vec![
+            vec![call("c1", "fs_read", json!({"path":"mid.txt"})), done()],
+            vec![call("c2", "fs_read", json!({"path":"mid.txt", "max_lines": 399})), done()],
+            vec![call("n1", "task_notes", json!({"text": format!("mid.txt has 150 rows{}", ".".repeat(800))})), done()],
+            // The first result is gone, so the same call is not refused.
+            vec![call("c3", "fs_read", json!({"path":"mid.txt"})), done()],
+            vec![answer("150 rows"), done()],
+        ]);
+        let mut f = fixture(mock, Arc::new(DenyAll), None, 8);
+        let ws = f.agent.roots.workspace().to_path_buf();
+        std::fs::write(ws.join("mid.txt"), (1..=150).map(|i| format!("row {i:03} ......................\n")).collect::<String>()).unwrap();
+        // In tokens, at the 8 characters each that the mock's usage gives: both results
+        // fit, the note after them does not.
+        let base = context::request_chars(&f.agent.prompt.build(&[]), f.agent.prompt.tools()) as u64 / 8;
+        let file = std::fs::metadata(ws.join("mid.txt")).unwrap().len() / 8;
+        let budget = (base + 2 * file) * 100 / 85;
+        f.agent.settings.context = ContextSettings { context_tokens: 4096 + budget, compact_ratio: 0.85, idle_ratio: 0.7, keep_ratio: 0.05 };
+        let st = Arc::new(Store::open_in_memory(&f._tmp.path().join("art")).unwrap());
+        f.agent.store = Some(st.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "count the rows", &tx, CancellationToken::new()).await;
+        assert_eq!((r.status, r.answer.as_str()), (RunStatus::Done, "150 rows"), "{:?}", r.error);
+        let ev = drain(&mut rx);
+        assert!(ev.iter().any(|e| matches!(e, AgentEvent::ToolResultsCleared { results: 1.., .. })), "{ev:#?}");
+        assert!(!ev.iter().any(|e| matches!(e, AgentEvent::ContextCompacted { .. })));
+        let text = |i: usize| s.history[i].content.clone().unwrap_or_default();
+        assert!(text(2).len() < 700, "{}", text(2));
+        assert_eq!(s.history.iter().filter(|m| m.content.as_deref().is_some_and(|c| c.contains("getting long"))).count(), 1);
+        assert!(!s.history.iter().any(|m| m.content.as_deref().is_some_and(|c| c.contains("you already called"))));
+        assert_eq!(st.load_messages(&s.id).unwrap().len(), s.history.len());
+        assert!(st.notes(&s.id).unwrap().starts_with("mid.txt has 150 rows"));
+    }
+
+    #[tokio::test]
+    async fn one_step_cannot_overfill_the_window() {
+        let read = |i: u32| call(&format!("c{i}"), "fs_read", json!({"path":"mid.txt", "max_lines": 300 + i}));
+        let mock = Mock::new(vec![
+            vec![read(1), read(2), read(3), read(4), call("n", "task_notes", json!({"text":"x"})), done()],
+            vec![answer("ok"), done()],
+        ]);
+        let mut f = fixture(mock, Arc::new(DenyAll), None, 8);
+        let ws = f.agent.roots.workspace().to_path_buf();
+        std::fs::write(ws.join("mid.txt"), (1..=150).map(|i| format!("row {i:03} ......................\n")).collect::<String>()).unwrap();
+        let base = context::request_chars(&f.agent.prompt.build(&[]), f.agent.prompt.tools()) as u64 / 8;
+        let file = std::fs::metadata(ws.join("mid.txt")).unwrap().len() / 8;
+        f.agent.settings.context = ContextSettings { context_tokens: 4096 + (base + 2 * file) * 100 / 85, ..Default::default() };
+        f.agent.store = Some(Arc::new(Store::open_in_memory(&f._tmp.path().join("art")).unwrap()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "read", &tx, CancellationToken::new()).await;
+        assert_eq!(r.status, RunStatus::Done);
+        let not_run: Vec<bool> = s.history.iter().filter(|m| m.role == Role::Tool).map(|m| m.content.as_deref().unwrap().contains("not run: the results above")).collect();
+        assert_eq!(not_run, [false, false, true, true, false], "notes always work");
     }
 
     #[tokio::test]
@@ -983,6 +1348,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compacts_between_turns_unless_a_message_arrives() {
+        let mock = Mock::new(vec![
+            vec![call("c1", "fs_read", json!({"path":"mid.txt"})), done()],
+            vec![call("c2", "fs_read", json!({"path":"README.md"})), done()],
+            vec![answer("It lists rows."), done()],
+            vec![answer("The user asked to read mid.txt; it lists rows."), done()], // summarizer
+            vec![answer("x"), done()],                                              // reads the new history ahead
+        ]);
+        let mut f = fixture(mock, Arc::new(DenyAll), None, 8);
+        let ws = f.agent.roots.workspace().to_path_buf();
+        std::fs::write(ws.join("mid.txt"), (1..=150).map(|i| format!("row {i:03} ......................\n")).collect::<String>()).unwrap();
+        // Never during the run, always after it.
+        f.agent.settings.context = ContextSettings { context_tokens: 4096 + 1024, compact_ratio: 100.0, idle_ratio: 0.1, keep_ratio: 0.05 };
+        let st = Arc::new(Store::open_in_memory(&f._tmp.path().join("art")).unwrap());
+        f.agent.store = Some(st.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = Session::new();
+        let r = f.agent.run(&mut s, "read mid.txt", &tx, CancellationToken::new()).await;
+        assert_eq!(r.status, RunStatus::Done, "{:?}", r.error);
+        let before = s.history.clone();
+        drain(&mut rx);
+
+        // The next message is already here: nothing changes and the model is not asked.
+        let stop = CancellationToken::new();
+        stop.cancel();
+        f.agent.compact_idle(&mut s, &r, &tx, &stop).await;
+        assert_eq!((s.history.len(), f.mock.requests.lock().unwrap().len()), (before.len(), 3));
+
+        f.agent.compact_idle(&mut s, &r, &tx, &CancellationToken::new()).await;
+        assert!(matches!(&drain(&mut rx)[..], [AgentEvent::ContextCompacted { run_id, .. }] if *run_id == r.run_id));
+        assert!(s.history[0].content.as_deref().unwrap().starts_with("<conversation_summary>"));
+        assert_eq!(s.history.last(), before.last(), "the answer stays word for word");
+        assert_eq!(st.load_messages(&s.id).unwrap().len(), s.history.len());
+        let reqs = f.mock.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs[4].sampling.max_tokens, Some(1));
+        assert_ne!(reqs[4].messages.last().unwrap().role, Role::Assistant);
+        // The log has the summary call; the steps table keeps the three steps.
+        let log = std::fs::read_dir(&f.traces).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect::<String>();
+        assert_eq!(log.matches("\"compacted_idle\"").count(), 1, "{log}");
+        assert_eq!(st.steps_for_run(&r.run_id).unwrap().iter().map(|x| x.outcome.as_str()).collect::<Vec<_>>(), ["tool_calls", "tool_calls", "answer"]);
+    }
+
+    #[tokio::test]
     async fn compacts_within_the_window_the_server_actually_loaded() {
         // Configured for 32K, but the server loaded 5K: without lowering the
         // budget nothing would compact and the server would cut the prompt itself.
@@ -1028,9 +1437,8 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut s = Session::new();
         let r = f.agent.run(&mut s, "send the lunch email", &tx, CancellationToken::new()).await;
-        assert_eq!(r.status, RunStatus::Error);
-        assert_eq!(r.steps, 4, "one real call, then three refused repeats");
-        assert!(r.error.unwrap().contains("repeating"));
+        assert_eq!(r.status, RunStatus::StepCap);
+        assert_eq!(r.steps, 5, "one real call, three refused repeats, then the answer step");
         let refusal = s.history[4].content.as_deref().unwrap();
         assert!(refusal.contains("The user's request is: \"send the lunch email\""), "{refusal}");
     }

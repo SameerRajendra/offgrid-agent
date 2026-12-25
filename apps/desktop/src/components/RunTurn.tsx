@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Brain, Check, ChevronRight, Loader2, Pencil, ShieldAlert, TriangleAlert, Undo2, Wrench, X } from "lucide-react";
@@ -176,6 +176,17 @@ function ApprovalPanel({ block, onDecide }: { block: ToolBlock; onDecide: OnDeci
   );
 }
 
+/** Seconds since the call started, so a long command does not look stuck. */
+function Running() {
+  const [secs, setSecs] = useState(0);
+  useEffect(() => {
+    const t0 = Date.now();
+    const id = setInterval(() => setSecs(Math.floor((Date.now() - t0) / 1000)), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return <span className="shrink-0 text-xs tabular-nums text-neutral-500">Running… {secs} s</span>;
+}
+
 function ToolCard({ block, onDecide, onUndo }: { block: ToolBlock; onDecide: OnDecide; onUndo: OnUndo }) {
   const [open, setOpen] = useState(false);
   const icon =
@@ -192,6 +203,7 @@ function ToolCard({ block, onDecide, onUndo }: { block: ToolBlock; onDecide: OnD
           <span className="font-mono font-medium">{block.tool}</span>
           {block.risk && <Badge variant={block.risk}>{block.risk}</Badge>}
           <span className="min-w-0 flex-1 truncate font-mono text-xs text-neutral-500">{block.summary ?? argsPreview(block.args)}</span>
+          {block.status === "running" && <Running />}
           {block.durationMs != null && <span className="text-xs tabular-nums text-neutral-400">{block.durationMs} ms</span>}
           <ChevronRight className={cn("size-4 text-neutral-400 transition-transform", open && "rotate-90")} />
         </CollapsibleTrigger>
@@ -254,7 +266,8 @@ export function RunTurn({ run, onDecide, onUndo }: { run: RunView; onDecide: OnD
       )}
       {run.status && (
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-neutral-400">
-          {run.status !== "done" && (
+          {run.status === "step_cap" && !run.error && <span>Stopped looking here. Send "continue" to go on.</span>}
+          {run.status !== "done" && run.status !== "step_cap" && (
             <Badge variant={run.status === "cancelled" ? "write" : "dangerous"}>{run.status.replace("_", " ")}</Badge>
           )}
           {run.steps.length > 0 && <span>{run.steps.length} steps</span>}

@@ -1,0 +1,9 @@
+id = "rag-07"
+category = "rag"
+fixture = "library"
+rag = true
+prompt = "What is the Wi-Fi password at my apartment?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["not find", "n't find", "no mention", "not in ", "n't have", "not have", "no record", "no information", "not contain", "n't contain", "not listed", "not stored", "not found", "no Wi-Fi"]

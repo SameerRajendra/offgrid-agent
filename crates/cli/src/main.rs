@@ -65,6 +65,11 @@ enum Cmd {
         #[command(subcommand)]
         action: MailCmd,
     },
+    /// The index of your documents and calendar (knowledge_search).
+    Index {
+        #[command(subcommand)]
+        action: Option<IndexCmd>,
+    },
     /// Run the offline eval suite (evals/tasks) headless, every call approved.
     Eval {
         /// Only tasks whose id matches this glob, e.g. "code-*".
@@ -88,9 +93,68 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum IndexCmd {
+    /// Index new and changed documents and events (default). Can be stopped and continued.
+    Sync {
+        /// Leave out the calendar (Thunderbird is closed).
+        #[arg(long)]
+        no_calendar: bool,
+        /// Make everything findable by words, and add the meaning later.
+        #[arg(long)]
+        no_vectors: bool,
+    },
+    /// Search the index the way the agent does.
+    Search {
+        query: Vec<String>,
+        /// "files" or "calendar".
+        #[arg(long)]
+        source: Option<String>,
+        /// Only paths that contain this.
+        #[arg(long)]
+        folder: Option<String>,
+        /// First and last date, YYYY-MM-DD: of the event, or when the file was modified.
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        before: Option<String>,
+        #[arg(long, default_value_t = 6)]
+        limit: usize,
+    },
+    /// What is indexed; with --failed, the documents that could not be read.
+    Status {
+        #[arg(long)]
+        failed: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum MailCmd {
     /// Sync now (read-only calls to Thunderbird), until every body is fetched.
-    Sync,
+    Sync {
+        /// Reach this many days back (default: [mail] in agent.toml).
+        #[arg(long)]
+        days: Option<u32>,
+    },
+    /// Sort recent mail with the rules and the local model.
+    Triage {
+        /// Local days to cover, today included.
+        #[arg(long)]
+        days: Option<u32>,
+    },
+    /// Important mail of the last days.
+    Digest {
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+    },
+    /// Compare the triage of a week with your labels (set in the app).
+    Score {
+        /// Any day of the week, YYYY-MM-DD.
+        #[arg(long)]
+        week: chrono::NaiveDate,
+        /// Also write the numbers (no mail contents) to this Markdown file.
+        #[arg(long)]
+        report: Option<std::path::PathBuf>,
+    },
     /// Search the local copy: words (prefix match), from:, subject:, body:.
     Search {
         query: Vec<String>,
@@ -101,6 +165,24 @@ enum MailCmd {
     },
     /// Folders synced, message counts and the last sync.
     Status,
+    /// Count a whole folder by type and sender, as the agent does.
+    Overview {
+        /// Part of the account's address, e.g. gmail.
+        #[arg(long)]
+        account: Option<String>,
+        /// Folder name (default: Inbox).
+        #[arg(long)]
+        folder: Option<String>,
+        /// Only the total and the biggest senders.
+        #[arg(long)]
+        totals: bool,
+        #[arg(long)]
+        unread: bool,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -135,6 +217,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Health => health(&cfg).await,
         Cmd::Mail { action } => mail_cmd(&cfg, action).await,
+        Cmd::Index { action } => index_cmd(&cfg, action.unwrap_or(IndexCmd::Sync { no_calendar: false, no_vectors: false })).await,
         Cmd::Chat { prompt, yes, profile, think, session } => {
             let profile = if think { Some("think".to_string()) } else { profile };
             chat(&cfg, prompt.join(" "), yes, profile, session).await
@@ -308,14 +391,81 @@ async fn health(cfg: &AgentConfig) -> Result<()> {
     Ok(())
 }
 
+async fn index_cmd(cfg: &AgentConfig, action: IndexCmd) -> Result<()> {
+    let svc = cfg.rag_service.clone().context("the index is off or cannot be opened (see [rag] in agent.toml)")?;
+    match action {
+        IndexCmd::Sync { no_calendar, no_vectors } => {
+            let lock = svc.lock()?;
+            let t = std::time::Instant::now();
+            let r = svc.sync_files(&lock, Arc::default(), |done, all| if done % 10 == 0 || done == all { eprint!("\r{done} of {all} documents   ") }).await?;
+            eprintln!();
+            println!("{GREEN}✓{RESET} documents: {} found, {} indexed, {} could not be read, {} removed ({:.0} s)", r.found, r.indexed, r.failed, r.removed, t.elapsed().as_secs_f64());
+            println!("  {DIM}skipped: {} online-only, {} too big, {} named like passwords or keys{RESET}", r.online_only, r.too_big, r.secret);
+            for m in &r.missing_roots {
+                println!("  {YELLOW}{} is not there; its documents were kept{RESET}", m.display());
+            }
+            if !no_calendar {
+                let hub = cfg.connect_mcp().await?;
+                match hub.servers.iter().find(|s| s.name == cfg.rag.calendar_server) {
+                    None => println!("{RED}✗{RESET} calendar: no MCP server named {:?} is connected", cfg.rag.calendar_server),
+                    Some(s) => match svc.sync_calendar(&lock, s).await {
+                        Ok(c) => {
+                            println!("{GREEN}✓{RESET} calendar: {} events in {} calendars, {} new or changed, {} removed", c.events, c.calendars, c.changed, c.removed);
+                            c.errors.iter().for_each(|e| println!("  {RED}{e}{RESET}"));
+                        }
+                        Err(e) => println!("{RED}✗{RESET} calendar: {e:#}"),
+                    },
+                }
+            }
+            if !no_vectors {
+                let (t, all) = (std::time::Instant::now(), svc.index.stats()?.pending);
+                let n = svc.embed_pending(&lock, || false, |n| eprint!("\r{n} of {all} passages   ")).await?;
+                eprintln!();
+                println!("{GREEN}✓{RESET} {n} passages embedded ({:.0} s)", t.elapsed().as_secs_f64());
+            }
+        }
+        IndexCmd::Search { query, source, folder, after, before, limit } => {
+            let source = match source.as_deref() {
+                None => None,
+                Some("files") => Some(rag::Source::File),
+                Some("calendar") => Some(rag::Source::Calendar),
+                Some(o) => anyhow::bail!("--source is files or calendar, not {o:?}"),
+            };
+            let t = std::time::Instant::now();
+            let (hits, note) = svc.search(&query.join(" "), &rag::SearchOpts { source, folder: folder.as_deref(), after: after.as_deref(), before: before.as_deref(), limit }).await?;
+            for (i, h) in hits.iter().enumerate() {
+                let n = |x: Option<f32>| x.map_or("-".into(), |x| format!("{x:.2}"));
+                let how = format!("relevance {}, similarity {}{}", n(h.relevance), n(h.cosine), if h.keyword { ", words" } else { "" });
+                println!("{CYAN}{how}{RESET} {}\n", rag::tool::show(i + 1, h));
+            }
+            println!("{DIM}{} passages in {:.2} s{RESET}", hits.len(), t.elapsed().as_secs_f64());
+            note.iter().for_each(|n| println!("{YELLOW}{n}{RESET}"));
+        }
+        IndexCmd::Status { failed } => {
+            let s = svc.index.stats()?;
+            println!("{} documents and {} events, {} passages ({} not embedded yet)", s.files, s.events, s.chunks, s.pending);
+            println!("{} could not be read, {} longer than the limit of {} passages", s.failed, s.cut, cfg.rag.max_passages);
+            if failed {
+                svc.index.failures()?.iter().for_each(|(k, why)| println!("  {k}: {why}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn mail_cmd(cfg: &AgentConfig, action: MailCmd) -> Result<()> {
     let store = cfg.open_store()?;
     match action {
-        MailCmd::Sync => {
+        MailCmd::Sync { days } => {
+            anyhow::ensure!(cfg.mail.enabled, "mail caching is off ([mail] enabled = false in agent.toml), so nothing was copied");
+            let mut mail = cfg.mail.clone();
+            if let Some(d) = days {
+                (mail.initial_days, mail.window_days) = (d, d);
+            }
             let hub = cfg.connect_mcp().await?;
             let server = hub.servers.iter().find(|s| s.name == cfg.mail.server).ok_or_else(|| anyhow::anyhow!("no MCP server named {:?} is connected (see mcp.toml)", cfg.mail.server))?;
             for pass in 1..=50 {
-                let r = personal::sync_mail(server, &store, &cfg.mail).await?;
+                let r = personal::sync_mail(server, &store, &mail).await?;
                 for f in &r.folders {
                     match &f.error {
                         None => println!("{GREEN}✓{RESET} {} — {} new, {} updated, {} bodies, {} removed", f.name, f.new, f.updated, f.bodies, f.pruned),
@@ -327,6 +477,53 @@ async fn mail_cmd(cfg: &AgentConfig, action: MailCmd) -> Result<()> {
                     break;
                 }
                 println!("pass {pass}: more bodies to fetch…");
+            }
+        }
+        MailCmd::Overview { account, folder, totals, unread, since, until } => {
+            let hub = cfg.connect_mcp().await?;
+            let tool = personal::MailOverview::from_servers(&hub.servers, &cfg.mail.server, cfg.build_backend()).with_context(|| format!("no MCP server named {:?} is connected (see mcp.toml)", cfg.mail.server))?;
+            let roots = Arc::new(tools::AllowedRoots::new(&cfg.workspace.path, &[], &cfg.sandbox.mount)?);
+            let started = std::time::Instant::now();
+            let r = tool.execute(serde_json::json!({"account": account, "folder": folder, "unread_only": unread, "since": since, "until": until, "totals_only": totals}), &tools::ToolCtx::new(roots, cfg.sandbox.clone())).await;
+            println!("{}\n{DIM}{:.1} s{RESET}", r.content, started.elapsed().as_secs_f64());
+        }
+        MailCmd::Triage { days } => {
+            let tc = personal::TriageConfig::load(&cfg.mail.triage)?;
+            let (since, until) = personal::last_days(days.unwrap_or(tc.days));
+            triage(cfg, &store, &tc, &since, &until).await?;
+        }
+        MailCmd::Digest { days } => {
+            let (since, until) = personal::last_days(days);
+            personal::apply_rules(&store, &personal::TriageConfig::load(&cfg.mail.triage)?, &since, &until)?;
+            let rows = store.triaged_mail(&since, &until)?;
+            let open = rows.iter().filter(|m| m.important().is_none()).count();
+            for m in rows.iter().filter(|m| m.important() == Some(true)) {
+                print_triaged(m);
+            }
+            println!("{DIM}{} messages{}{RESET}", rows.len(), if open > 0 { format!(", {open} not sorted yet: agent mail triage --days {days}") } else { String::new() });
+        }
+        MailCmd::Score { week, report } => {
+            let tc = personal::TriageConfig::load(&cfg.mail.triage)?;
+            let (monday, since, until) = personal::week_of(week);
+            if personal::score_week(&store, week)?.labeled == 0 {
+                anyhow::bail!("no labels in the week of {monday}; set them in the app (Mail, then Label)");
+            }
+            triage(cfg, &store, &tc, &since, &until).await?;
+            let s = personal::score_week(&store, week)?;
+            let md = s.markdown(&cfg.backend.model);
+            println!("\n{md}");
+            for (title, list) in [("Missed", &s.missed), ("Wrong picks", &s.wrong)] {
+                if !list.is_empty() {
+                    println!("{title}:");
+                    list.iter().for_each(print_triaged);
+                }
+            }
+            if let Some(p) = report {
+                if let Some(d) = p.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+                std::fs::write(&p, md)?;
+                println!("numbers written to {}", p.display());
             }
         }
         MailCmd::Search { query, limit, unread } => {
@@ -355,6 +552,26 @@ async fn mail_cmd(cfg: &AgentConfig, action: MailCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn triage(cfg: &AgentConfig, store: &agent_core::Store, tc: &personal::TriageConfig, since: &str, until: &str) -> Result<()> {
+    let backend = cfg.build_backend();
+    let t = std::time::Instant::now();
+    let rep = personal::run_triage(store, &*backend, tc, since, until, || false, |r| {
+        eprint!("\r{} sorted by the model, {} to go   ", r.classified, r.pending);
+    })
+    .await?;
+    eprintln!();
+    println!("{} messages; the model judged {} in {:.0} s, {} unusable answers", rep.messages, rep.classified, t.elapsed().as_secs_f64(), rep.failed);
+    Ok(())
+}
+
+fn print_triaged(m: &agent_core::TriagedMail) {
+    let model = m.model.as_ref().filter(|_| m.rule.as_ref().is_none_or(|r| r.verdict.is_empty()));
+    let reason = model.map(|r| r.reason.as_str()).or(m.rule.as_ref().map(|r| r.reason.as_str())).unwrap_or("");
+    let action = if model.is_some_and(|r| r.action_needed) { format!(" {YELLOW}[action]{RESET}") } else { String::new() };
+    let due = model.and_then(|r| r.deadline.as_ref()).map(|d| format!(" {YELLOW}[{d}]{RESET}")).unwrap_or_default();
+    println!("  {}  {}  {}{action}{due}\n    {DIM}{reason}{RESET}", m.date.get(..16).unwrap_or(&m.date).replace('T', " "), m.author, m.subject);
 }
 
 fn print_preview(p: Option<&tools::Preview>) {
@@ -424,7 +641,9 @@ async fn chat(cfg: &AgentConfig, first: String, yes: bool, profile: Option<Strin
     for s in hub.status.iter().filter(|s| !s.ok) {
         println!("{YELLOW}MCP server {} is unavailable: {}{RESET}", s.name, s.error.as_deref().unwrap_or("?"));
     }
-    let agent = Arc::new(build_agent(cfg, approver.clone(), profile.as_deref(), Some(store.clone()), &hub.tools)?);
+    let mut extra = hub.tools.clone();
+    extra.extend(personal::MailOverview::from_servers(&hub.servers, &cfg.mail.server, cfg.build_backend()));
+    let agent = Arc::new(build_agent(cfg, approver.clone(), profile.as_deref(), Some(store.clone()), &extra)?);
     let interactive = first.trim().is_empty();
     let mut session = match resume {
         Some(id) => {
@@ -438,15 +657,38 @@ async fn chat(cfg: &AgentConfig, first: String, yes: bool, profile: Option<Strin
     if interactive {
         println!("{DIM}session {} · profile {} · Ctrl-C cancels a run · empty line or Ctrl-Z quits{RESET}", session.id, agent.settings.profile.name);
     }
+    let mut last: Option<agent_core::RunSummary> = None;
     loop {
         let prompt = match next.take() {
             Some(p) => p,
-            None => match tokio::task::spawn_blocking(|| ask_line("\n> ")).await? {
-                Some(l) if !l.trim().is_empty() => l,
-                _ => break,
-            },
+            None => {
+                // A long chat is compacted while the user reads and types.
+                let stop = CancellationToken::new();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let idle = {
+                    let (agent, stop, last) = (agent.clone(), stop.clone(), last.take());
+                    tokio::spawn(async move {
+                        if let Some(r) = last {
+                            agent.compact_idle(&mut session, &r, &tx, &stop).await;
+                        }
+                        session
+                    })
+                };
+                let line = tokio::task::spawn_blocking(|| ask_line("\n> ")).await?;
+                stop.cancel();
+                session = idle.await?;
+                while let Ok(ev) = rx.try_recv() {
+                    print_compacted(&ev);
+                }
+                match line {
+                    Some(l) if !l.trim().is_empty() => l,
+                    _ => break,
+                }
+            }
         };
-        session = run_once(agent.clone(), approver.clone(), session, prompt, yes).await?;
+        let r;
+        (session, r) = run_once(agent.clone(), approver.clone(), session, prompt, yes).await?;
+        last = Some(r);
         if !interactive {
             break;
         }
@@ -454,7 +696,16 @@ async fn chat(cfg: &AgentConfig, first: String, yes: bool, profile: Option<Strin
     Ok(())
 }
 
-async fn run_once(agent: Arc<agent_core::Agent>, approver: Arc<ChannelApprover>, mut session: Session, prompt: String, yes: bool) -> Result<Session> {
+fn print_compacted(ev: &AgentEvent) {
+    if let AgentEvent::ContextCompacted { summarized_messages, tokens_before, tokens_after, ms, .. } = ev {
+        println!("{RESET}\n{YELLOW}⟲ context compacted:{RESET} {DIM}{summarized_messages} messages summarized, ~{tokens_before} → ~{tokens_after} tokens ({:.1} s){RESET}", *ms as f64 / 1000.0);
+    }
+    if let AgentEvent::ToolResultsCleared { results, tokens_before, tokens_after, .. } = ev {
+        println!("{RESET}\n{YELLOW}⟲ old tool results removed:{RESET} {DIM}{results} results, ~{tokens_before} → ~{tokens_after} tokens{RESET}");
+    }
+}
+
+async fn run_once(agent: Arc<agent_core::Agent>, approver: Arc<ChannelApprover>, mut session: Session, prompt: String, yes: bool) -> Result<(Session, agent_core::RunSummary)> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
     let task = {
@@ -547,9 +798,7 @@ async fn run_once(agent: Arc<agent_core::Agent>, approver: Arc<ChannelApprover>,
                         }
                         println!("  {c}{m}{RESET} {summary} {DIM}({duration_ms} ms{art}){RESET}");
                     }
-                    AgentEvent::ContextCompacted { summarized_messages, tokens_before, tokens_after, .. } => {
-                        println!("{RESET}\n{YELLOW}⟲ context compacted:{RESET} {DIM}{summarized_messages} messages summarized, ~{tokens_before} → ~{tokens_after} tokens{RESET}");
-                    }
+                    ev @ (AgentEvent::ContextCompacted { .. } | AgentEvent::ToolResultsCleared { .. }) => print_compacted(&ev),
                     AgentEvent::StepMetrics { step, metrics: m, .. } => {
                         let cached = m.cached_tokens.map(|c| format!(", cached {c}")).unwrap_or_default();
                         let tps = m.decode_tps.map(|t| format!(" @ {t:.1} tok/s")).unwrap_or_default();
@@ -569,6 +818,6 @@ async fn run_once(agent: Arc<agent_core::Agent>, approver: Arc<ChannelApprover>,
             }
         }
     }
-    let (session, _summary) = task.await?;
-    Ok(session)
+    let (session, summary) = task.await?;
+    Ok((session, summary))
 }

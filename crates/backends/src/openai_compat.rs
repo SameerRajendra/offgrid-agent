@@ -25,6 +25,11 @@ pub struct LlamaServerConfig {
     pub send_chat_template_kwargs: bool,
 }
 
+/// How long to wait for a connection to a server on this machine. One that runs
+/// accepts within a millisecond, even while it is busy; without a limit Windows
+/// takes 2 s to report that nothing listens on a port.
+pub(crate) const LOCAL_CONNECT: Duration = Duration::from_millis(300);
+
 pub struct LlamaServerBackend {
     cfg: LlamaServerConfig,
     client: reqwest::Client,
@@ -32,8 +37,9 @@ pub struct LlamaServerBackend {
 
 impl LlamaServerBackend {
     pub fn new(cfg: LlamaServerConfig) -> Self {
+        let local = reqwest::Url::parse(&cfg.base_url).is_ok_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost")));
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
+            .connect_timeout(if local { LOCAL_CONNECT } else { Duration::from_secs(5) })
             .build()
             .expect("reqwest client");
         Self { cfg, client }
@@ -71,6 +77,9 @@ impl LlamaServerBackend {
                     .map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}}))
                     .collect(),
             );
+            if req.no_tool_calls {
+                body["tool_choice"] = json!("none");
+            }
         }
         if self.cfg.send_chat_template_kwargs {
             body["chat_template_kwargs"] = json!({ "enable_thinking": s.thinking });
@@ -78,6 +87,9 @@ impl LlamaServerBackend {
         if !s.thinking {
             // LM Studio ignores enable_thinking but honours reasoning_effort "none".
             body["reasoning_effort"] = json!("none");
+        }
+        if let Some(schema) = &req.json_schema {
+            body["response_format"] = json!({ "type": "json_schema", "json_schema": { "name": "answer", "strict": true, "schema": schema } });
         }
         body
     }
@@ -151,21 +163,25 @@ impl Backend for LlamaServerBackend {
         // The server root, without the OpenAI-style /v1.
         let base = self.cfg.base_url.trim_end_matches('/');
         let root = base.strip_suffix("/v1").unwrap_or(base);
+        // Outer None: nothing answers there, so asking again is a waste of time.
         let get = |url: String| async move {
-            let r = self.client.get(&url).timeout(Duration::from_secs(3)).send().await.ok()?;
-            if !r.status().is_success() {
-                return None;
-            }
-            r.json::<Value>().await.ok()
+            let r = match self.client.get(&url).timeout(Duration::from_secs(3)).send().await {
+                Err(e) if e.is_connect() => return None,
+                r => r.ok().filter(|r| r.status().is_success()),
+            };
+            Some(match r {
+                Some(r) => r.json::<Value>().await.ok(),
+                None => None,
+            })
         };
         // LM Studio: /api/v0/models/<id> has loaded_context_length while loaded.
-        if let Some(v) = get(format!("{root}/api/v0/models/{}", self.cfg.model)).await
+        if let Some(v) = get(format!("{root}/api/v0/models/{}", self.cfg.model)).await?
             && let Some(n) = v.get("loaded_context_length").and_then(Value::as_u64)
         {
             return Some(n);
         }
         // llama-server: /props has the slot context size.
-        let v = get(format!("{root}/props")).await?;
+        let v = get(format!("{root}/props")).await??;
         v.pointer("/default_generation_settings/n_ctx").or_else(|| v.get("n_ctx")).and_then(Value::as_u64)
     }
 
@@ -317,11 +333,15 @@ mod tests {
             messages: vec![ChatMessage::user("hi")],
             tools: vec![ToolSpec { name: "fs_list".into(), description: "d".into(), parameters: json!({"type":"object"}) }],
             sampling: SamplingProfile::default(),
+            json_schema: Some(json!({"type": "object"})),
+            no_tool_calls: true,
         };
         let body = b.build_body(&req);
         assert_eq!(body["tools"][0]["function"]["name"], "fs_list");
+        assert_eq!(body["tool_choice"], "none");
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["stream"], true);
+        assert_eq!(body["response_format"]["json_schema"]["schema"]["type"], "object");
     }
 }

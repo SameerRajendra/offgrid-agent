@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::{Child, Command};
 
+use crate::openai_compat::LOCAL_CONNECT;
 use crate::{Backend, BackendError, BackendEvent, ChatRequest, HealthInfo, LlamaServerBackend, LlamaServerConfig};
 
 /// `[server]` in agent.toml.
@@ -32,6 +33,9 @@ pub struct ServerConfig {
     #[serde(default)]
     pub lib_dir: Option<PathBuf>,
     pub model_path: PathBuf,
+    /// Chat template to use in place of the one inside the model file.
+    #[serde(default)]
+    pub chat_template: Option<PathBuf>,
     /// Extra arguments. Model, alias, host, port and context come from the config.
     #[serde(default)]
     pub args: Vec<String>,
@@ -91,7 +95,7 @@ impl ManagedServer {
             context_tokens,
             log,
             // No proxy: every address here is on this machine.
-            client: reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap_or_default(),
+            client: reqwest::Client::builder().no_proxy().connect_timeout(LOCAL_CONNECT).timeout(Duration::from_secs(3)).build().unwrap_or_default(),
             child: tokio::sync::Mutex::new(None),
             state: Mutex::new(ServerState::Stopped),
             #[cfg(windows)]
@@ -192,8 +196,14 @@ impl ManagedServer {
         cmd.arg("-m")
             .arg(&self.cfg.model_path)
             .args(["--alias", &self.backend.model, "--host", "127.0.0.1", "--port", &port.to_string(), "-c", &self.context_tokens.to_string()])
-            .args(&self.cfg.args)
-            .stdin(Stdio::null())
+            .args(&self.cfg.args);
+        if let Some(t) = &self.cfg.chat_template {
+            if !t.is_file() {
+                return Err(format!("chat template {} not found (server.chat_template in agent.toml)", t.display()));
+            }
+            cmd.arg("--chat-template-file").arg(t);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(log)
             .stderr(log2)
             .kill_on_drop(true);
@@ -400,9 +410,22 @@ mod tests {
     }
 
     fn server(root: &str, lmstudio: Option<String>, dir: &Path) -> ManagedServer {
-        let cfg = ServerConfig { enabled: true, exe: Some(dir.join("missing.exe")), lib_dir: None, model_path: dir.join("m.gguf"), args: vec![], start_timeout_secs: 2, lmstudio_url: lmstudio };
+        let cfg = ServerConfig { enabled: true, exe: Some(dir.join("missing.exe")), lib_dir: None, model_path: dir.join("m.gguf"), chat_template: None, args: vec![], start_timeout_secs: 2, lmstudio_url: lmstudio };
         let backend = LlamaServerConfig { id: "llama-server".into(), base_url: format!("{root}/v1"), model: "m".into(), send_chat_template_kwargs: true };
         ManagedServer::new(cfg, backend, 4096, dir.join("logs").join("server.log"))
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_is_noticed_quickly() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = format!("http://{}", l.local_addr().unwrap());
+        drop(l);
+        let s = server(&root, Some(root.clone()), &std::env::temp_dir());
+        let t = Instant::now();
+        assert!(matches!(s.probe().await, Probe::Down));
+        s.refuse_if_lmstudio_is_loaded().await.unwrap();
+        assert_eq!(LlamaServerBackend::new(s.backend.clone()).loaded_context().await, None);
+        assert!(t.elapsed() < Duration::from_millis(1500), "took {:?}", t.elapsed());
     }
 
     #[tokio::test]

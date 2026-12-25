@@ -182,6 +182,30 @@ const MIGRATIONS: &[&str] = &[
         messages    INTEGER NOT NULL DEFAULT 0
     );
     "#,
+    // v6: mail triage (rules, then the model) and the user's own labels.
+    r#"
+    CREATE TABLE mail_triage (
+        folder_path    TEXT NOT NULL,
+        message_id     TEXT NOT NULL,
+        rule_verdict   TEXT NOT NULL,
+        rule_reason    TEXT NOT NULL DEFAULT '',
+        rule_important INTEGER NOT NULL DEFAULT 0,
+        importance     TEXT,
+        reason         TEXT NOT NULL DEFAULT '',
+        action_needed  INTEGER NOT NULL DEFAULT 0,
+        deadline       TEXT,
+        model_stamp    TEXT,
+        updated_at     TEXT NOT NULL,
+        PRIMARY KEY (folder_path, message_id)
+    );
+    CREATE TABLE mail_labels (
+        folder_path TEXT NOT NULL,
+        message_id  TEXT NOT NULL,
+        important   INTEGER NOT NULL,
+        labeled_at  TEXT NOT NULL,
+        PRIMARY KEY (folder_path, message_id)
+    );
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

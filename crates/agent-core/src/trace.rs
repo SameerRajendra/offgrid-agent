@@ -1,5 +1,6 @@
 //! One JSONL record per agent step: `<data>/traces/YYYY-MM-DD.jsonl`.
-//! The same record goes to the `steps` table in SQLite (see `store::StepRow`).
+//! The same record goes to the `steps` table in SQLite (see `store::StepRow`),
+//! except for compactions, which are not steps.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -29,7 +30,9 @@ pub struct TraceRecord {
     /// Tool names called in this step, comma-joined (None when the step answered).
     pub tool: Option<String>,
     pub tool_ms: u64,
-    /// "tool_calls", "answer", "cancelled" or "error".
+    /// "tool_calls", "answer", "length", "cancelled" or "error". The summary call of
+    /// a compaction has its own record: "compacted" when the step waited for it,
+    /// "compacted_idle" when it was made after the run's last step.
     pub outcome: String,
 }
 

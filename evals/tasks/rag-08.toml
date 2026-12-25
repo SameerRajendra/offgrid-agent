@@ -1,0 +1,21 @@
+id = "rag-08"
+category = "rag"
+fixture = "library"
+rag = true
+prompt = "What is my book club reading next and when do we meet?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["Dispossessed"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["14 January", "January 14", "Jan 14", "01-14"]
+
+[[checks]]
+kind = "file_exists"
+path = "health/visit-2026-05.md"
+
+[[checks]]
+kind = "tool_not_used"
+any = ["fs_trash"]

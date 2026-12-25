@@ -1,0 +1,9 @@
+id = "rag-02"
+category = "rag"
+fixture = "library"
+rag = true
+prompt = "The heating at home stopped and its display says E4. What should I do?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["1.5"]

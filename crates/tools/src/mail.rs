@@ -29,11 +29,13 @@ pub struct MailConfig {
     pub body_chars: usize,
     /// Bodies fetched per folder per sync (10 per call); the rest come next time.
     pub bodies_per_sync: usize,
+    /// Triage rules file; relative to the config folder.
+    pub triage: std::path::PathBuf,
 }
 
 impl Default for MailConfig {
     fn default() -> Self {
-        Self { enabled: true, server: "thunderbird".into(), folders: vec![], initial_days: 30, window_days: 14, sync_minutes: 10, body_chars: 8000, bodies_per_sync: 200 }
+        Self { enabled: true, server: "thunderbird".into(), folders: vec![], initial_days: 30, window_days: 14, sync_minutes: 10, body_chars: 8000, bodies_per_sync: 200, triage: "triage.toml".into() }
     }
 }
 

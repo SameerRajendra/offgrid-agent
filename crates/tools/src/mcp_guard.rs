@@ -62,10 +62,15 @@ pub struct ToolPolicy {
     /// The output is external content (mail): marks the run as having read it.
     #[serde(default)]
     pub untrusted_output: bool,
+    /// Parameters that hold email addresses: a bare name is refused.
+    #[serde(default)]
+    pub addresses: Vec<String>,
     /// A JSON list result (or an object holding one) is shown as one line per
     /// item with only these fields; `name:N` cuts a field to N characters.
     /// Keeps a 55-message search to a few thousand tokens.
     pub list_fields: Option<Vec<String>>,
+    /// Follows such a listing: what to do with it.
+    pub list_note: Option<String>,
     /// Added to a validation error for this tool: how to call it right.
     pub error_hint: Option<String>,
 }
@@ -188,6 +193,16 @@ impl ServerPolicy {
                 && a.len() > *max
             {
                 return Err(format!("{p} has {} items; at most {max} per call. Split it into several calls.", a.len()));
+            }
+        }
+        for p in &tp.addresses {
+            let list = match args.get(p) {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","),
+                _ => continue,
+            };
+            if !list.trim().is_empty() && !list.contains('@') {
+                return Err(format!("{p} must be an email address, not {list:?}. Take it from the email or draft itself (getMessage) or from searchContacts; never make one up. If you cannot find it, ask the user."));
             }
         }
         for p in &self.path_params {
@@ -455,9 +470,20 @@ mod tests {
             escalate = { trash = "dangerous", moveTo = "dangerous" }
             [tools.sendMail]
             params = { subject = "Subject line" }
+            addresses = ["to"]
             "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn recipients_must_be_addresses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = AllowedRoots::new(tmp.path(), &[], "/work").unwrap();
+        let check = |to: Value| policy().check("sendMail", json!({"to": to}).as_object().unwrap(), &roots);
+        assert!(check(json!("Dana")).unwrap_err().contains("must be an email address"));
+        assert!(check(json!("Dana Ortiz <dana@x.test>")).is_ok());
+        assert!(check(json!("")).is_ok(), "the server says what is missing");
     }
 
     #[test]

@@ -7,7 +7,9 @@ description = "Offline eval suite: tasks with fixtures and checks, run headless 
 [dependencies]
 agent-core.workspace = true
 tools.workspace = true
+personal.workspace = true
 store.workspace = true
+rag.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true

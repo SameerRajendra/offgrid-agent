@@ -1,0 +1,13 @@
+id = "rag-04"
+category = "rag"
+fixture = "library"
+rag = true
+prompt = "Why did our site go down this autumn, and who is making sure it does not happen again?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["certificate"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["Priya", "Tomas"]

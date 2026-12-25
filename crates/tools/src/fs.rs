@@ -1,14 +1,20 @@
 //! Native file tools (Read tier). They run on Windows against real folders,
 //! always through `AllowedRoots`.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use globset::GlobBuilder;
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::util::{human_size, looks_binary};
 use crate::{RiskTier, Tool, ToolCtx, ToolResult, parse_args, schema_of};
@@ -195,10 +201,14 @@ impl Tool for FsRead {
             // Stop at a line boundary once the page reaches READ_PAGE_CHARS, so the
             // page fits in the context whole and the paging hint stays exact.
             let mut end = (start - 1 + max).min(total);
+            // A little more than a page is given whole: the last lines are not worth
+            // another call.
+            let wanted: usize = all.iter().take(end).skip(start - 1).map(|l| l.chars().count() + 1).sum();
+            let page = if wanted <= READ_PAGE_CHARS * 23 / 20 { wanted } else { READ_PAGE_CHARS };
             let mut chars = 0usize;
             for (i, line) in all.iter().enumerate().take(end).skip(start - 1) {
                 chars += line.chars().count() + 1;
-                if chars > READ_PAGE_CHARS && i >= start {
+                if chars > page && i >= start {
                     end = i;
                     break;
                 }
@@ -355,14 +365,19 @@ impl NameMatch {
 
 fn scan_content(path: &Path, needle: &str, rel: &str, out: &mut Vec<String>, max: usize) {
     let Ok(meta) = std::fs::metadata(path) else { return };
-    if meta.len() > MAX_SCAN_BYTES {
+    let document = crate::extract::is_document(path);
+    if meta.len() > if document { MAX_DOC_BYTES } else { MAX_SCAN_BYTES } {
         return;
     }
     let Ok(bytes) = std::fs::read(path) else { return };
-    if looks_binary(&bytes) {
+    let text = if document {
+        let Ok(t) = crate::extract::extract(path, &bytes) else { return };
+        t.into()
+    } else if looks_binary(&bytes) {
         return;
-    }
-    let text = String::from_utf8_lossy(&bytes);
+    } else {
+        String::from_utf8_lossy(&bytes)
+    };
     for (i, line) in text.lines().enumerate() {
         if out.len() >= max {
             return;
@@ -380,7 +395,7 @@ impl Tool for FsSearch {
         "fs_search"
     }
     fn description(&self) -> &'static str {
-        "Find files by name (glob or text) and/or search inside files for text, within the allowed folders. Respects .gitignore and skips hidden files."
+        "Find files by name (glob or text) and/or search inside files for text, within the allowed folders. Respects .gitignore and skips hidden files. PDF and Office files are searched inside only when path is that one file."
     }
     fn parameters(&self) -> Value {
         schema_of::<FsSearchArgs>()
@@ -411,6 +426,7 @@ impl Tool for FsSearch {
             let max = a.max_results.unwrap_or(50).clamp(1, 200);
             let mut results = Vec::new();
             let mut files_matched = 0usize;
+            let mut unread_documents = 0usize;
             let walker = WalkBuilder::new(&base).require_git(false).sort_by_file_path(|x, y| x.cmp(y)).build();
             for entry in walker.flatten() {
                 if results.len() >= max || cancel.is_cancelled() {
@@ -430,6 +446,8 @@ impl Tool for FsSearch {
                         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                         results.push(format!("{rel}  ({})", human_size(size)));
                     }
+                    // Extracting every PDF in a folder would take minutes.
+                    Some(_) if crate::extract::is_document(entry.path()) && !base.is_file() => unread_documents += 1,
                     Some(n) => {
                         let before = results.len();
                         scan_content(entry.path(), n, &rel, &mut results, max);
@@ -443,7 +461,11 @@ impl Tool for FsSearch {
             let capped = if results.len() >= max { " (limit reached)" } else { "" };
             let summary = format!("{} {kind} in {files_matched} files{capped}", results.len());
             let body = if results.is_empty() { "(no matches)".to_string() } else { results.join("\n") };
-            ToolResult::ok(format!("[{summary}]\n{body}"), summary)
+            let note = match unread_documents {
+                0 => String::new(),
+                n => format!("\n[{n} PDF or Office files here were not searched inside; give one as path to search it]"),
+            };
+            ToolResult::ok(format!("[{summary}]\n{body}{note}"), summary)
         })
         .await
     }
@@ -609,6 +631,133 @@ impl Tool for FsDuplicates {
     }
 }
 
+// ---------------------------------------------------------------- fs_largest
+
+/// A whole drive takes seconds on an SSD; a slow disk gets a partial answer, not an endless wait.
+const LARGEST_TIME_LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FsLargestArgs {
+    /// Folder or whole drive to scan with all its subfolders, e.g. "D:\\" or "docs" (default: the workspace). One drive per call.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// How many files to show (default 20, max 100).
+    #[serde(default)]
+    pub max_results: Option<usize>,
+}
+
+pub struct FsLargest;
+
+/// Scans everything under `dir` (hidden files too; links are not followed) and
+/// returns the report. Reads only names and sizes, never file contents.
+fn largest_files(dir: &Path, max: usize, limit: Duration, roots: &crate::AllowedRoots, cancel: &CancellationToken) -> ToolResult {
+    // The `max` biggest so far, smallest on top. `floor` is the size a file must
+    // beat once the heap is full, so most files never take the lock.
+    let top: Mutex<BinaryHeap<Reverse<(u64, PathBuf)>>> = Mutex::new(BinaryHeap::new());
+    let floor = AtomicU64::new(0);
+    let (files, bytes, unread) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let timed_out = AtomicBool::new(false);
+    let started = Instant::now();
+    WalkBuilder::new(dir).standard_filters(false).follow_links(false).build_parallel().run(|| {
+        Box::new(|entry| {
+            if cancel.is_cancelled() {
+                return WalkState::Quit;
+            }
+            if started.elapsed() > limit {
+                timed_out.store(true, Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                unread.fetch_add(1, Relaxed);
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                return WalkState::Continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                unread.fetch_add(1, Relaxed);
+                return WalkState::Continue;
+            };
+            let size = meta.len();
+            files.fetch_add(1, Relaxed);
+            bytes.fetch_add(size, Relaxed);
+            if size > floor.load(Relaxed) {
+                let mut top = top.lock().unwrap();
+                top.push(Reverse((size, entry.into_path())));
+                if top.len() > max {
+                    top.pop();
+                }
+                if top.len() == max {
+                    floor.store(top.peek().map_or(0, |r| r.0.0), Relaxed);
+                }
+            }
+            WalkState::Continue
+        })
+    });
+    if cancel.is_cancelled() {
+        return ToolResult::err("cancelled by user");
+    }
+    let (files, bytes, unread) = (files.into_inner(), bytes.into_inner(), unread.into_inner());
+    let mut found: Vec<(u64, PathBuf)> = top.into_inner().unwrap().into_iter().map(|r| r.0).collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut header = format!("[{}: {files} files, {} in total", roots.display(dir), human_size(bytes));
+    if unread > 0 {
+        header.push_str(&format!("; {unread} files or folders could not be read, so larger files may be missing"));
+    }
+    if timed_out.into_inner() {
+        header.push_str(&format!("; INCOMPLETE: stopped after {} s, so larger files may be missing (scan a subfolder instead)", limit.as_secs()));
+    }
+    header.push(']');
+    let Some((biggest, _)) = found.first() else {
+        return ToolResult::ok(format!("{header}\nNo files larger than 0 bytes found."), "no files found");
+    };
+    let summary = format!("{} largest of {files} files; biggest {}", found.len(), human_size(*biggest));
+    let mut out = vec![header];
+    for (i, (size, p)) in found.iter().enumerate() {
+        out.push(format!("{}. {}  {}", i + 1, human_size(*size), roots.display(p)));
+    }
+    ToolResult::ok(out.join("\n"), summary)
+}
+
+#[async_trait]
+impl Tool for FsLargest {
+    fn name(&self) -> &'static str {
+        "fs_largest"
+    }
+    fn description(&self) -> &'static str {
+        "Find the largest files in a folder or on a whole drive, biggest first, with the total size. Scans a full drive in seconds to a minute and needs no approval; use it instead of find, du or python for questions about file sizes and disk space. Includes hidden files. Read-only."
+    }
+    fn parameters(&self) -> Value {
+        schema_of::<FsLargestArgs>()
+    }
+    fn risk(&self) -> RiskTier {
+        RiskTier::Read
+    }
+    async fn execute(&self, args: Value, ctx: &ToolCtx) -> ToolResult {
+        let a: FsLargestArgs = match parse_args(self.name(), args) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let roots = ctx.roots.clone();
+        let cancel = ctx.cancel.clone();
+        blocking(move || {
+            let input = a.path.as_deref().unwrap_or(".").trim();
+            // "D:" alone means the drive here, not that drive's current folder.
+            let drive = matches!(input.as_bytes(), [l, b':'] if l.is_ascii_alphabetic()).then(|| format!("{input}\\"));
+            let dir = match roots.resolve_existing(drive.as_deref().unwrap_or(input)) {
+                Ok(p) => p,
+                Err(e) => return ToolResult::err(e.to_string()),
+            };
+            if !dir.is_dir() {
+                return ToolResult::err(format!("not a directory: {input}"));
+            }
+            largest_files(&dir, a.max_results.unwrap_or(20).clamp(1, 100), LARGEST_TIME_LIMIT, &roots, &cancel)
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,6 +814,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_looks_inside_one_document_and_says_when_it_did_not() {
+        let (_d, c) = ctx();
+        let doc = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/fixtures/documents/reports/q3.docx");
+        std::fs::copy(doc, c.roots.workspace().join("q3.docx")).unwrap();
+        let r = FsSearch.execute(json!({"content": "q3"}), &c).await;
+        assert!(r.content.contains("1 PDF or Office files here were not searched inside"), "{}", r.content);
+        let r = FsSearch.execute(json!({"content": "q3", "path": "q3.docx"}), &c).await;
+        assert!(r.content.contains("q3.docx:") && !r.content.contains("not searched"), "{}", r.content);
+    }
+
+    #[tokio::test]
     async fn search_by_glob_and_content() {
         let (_t, c) = ctx();
         let r = FsSearch.execute(json!({"pattern":"**/*.md"}), &c).await;
@@ -692,5 +852,60 @@ mod tests {
         assert!(r.content.contains("1 duplicate copies in 1 groups"), "{}", r.content);
         assert!(r.content.contains("copy1.txt") && r.content.contains("docs/copy2.txt"), "{}", r.content);
         assert!(!r.content.contains("unique.txt") && !r.content.contains("empty1.txt") && !r.content.contains(".evals"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn largest_lists_biggest_first_with_hidden_files() {
+        let (t, c) = ctx();
+        let ws = t.path().join("ws");
+        std::fs::create_dir_all(ws.join(".cache")).unwrap();
+        std::fs::write(ws.join(".gitignore"), "*.iso\n").unwrap();
+        std::fs::write(ws.join("docs/big.iso"), vec![0u8; 5000]).unwrap();
+        std::fs::write(ws.join(".cache/mid.bin"), vec![0u8; 3000]).unwrap();
+        std::fs::write(ws.join("small.bin"), vec![0u8; 1000]).unwrap();
+        let r = FsLargest.execute(json!({"max_results": 2}), &c).await;
+        assert!(r.ok, "{}", r.content);
+        let lines: Vec<_> = r.content.lines().collect();
+        assert_eq!(lines[1..], ["1. 4.9 KB  docs/big.iso", "2. 2.9 KB  .cache/mid.bin"], "{}", r.content);
+        assert!(lines[0].starts_with("[.: 7 files, "), "{}", lines[0]);
+        assert_eq!(r.summary, "2 largest of 7 files; biggest 4.9 KB");
+        let r = FsLargest.execute(json!({"path": "docs"}), &c).await;
+        assert!(r.content.contains("big.iso") && !r.content.contains("small.bin"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn largest_stays_in_the_allowed_folders_and_reports_partial_scans() {
+        let (t, c) = ctx();
+        std::fs::write(t.path().join("outside.bin"), vec![0u8; 9000]).unwrap();
+        for p in ["..", "C:", "C:\\", "/mnt/c", "README.md", "nope"] {
+            let r = FsLargest.execute(json!({"path": p}), &c).await;
+            assert!(!r.ok, "{p}: {}", r.content);
+        }
+        let ws = c.roots.workspace();
+        #[cfg(windows)]
+        {
+            // A junction inside the folder is not followed out of it.
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(ws.join("link")).arg(t.path()).output().unwrap();
+            assert!(made.status.success());
+        }
+        let r = FsLargest.execute(json!({}), &c).await;
+        assert!(r.ok && !r.content.contains("outside.bin"), "{}", r.content);
+        let r = largest_files(ws, 5, Duration::ZERO, &c.roots, &c.cancel);
+        assert!(r.ok && r.content.contains("INCOMPLETE"), "{}", r.content);
+        c.cancel.cancel();
+        assert!(!FsLargest.execute(json!({}), &c).await.ok);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn largest_accepts_a_bare_drive_letter() {
+        let (t, c) = ctx();
+        let roots = Arc::new(AllowedRoots::new(t.path().join("ws"), &[], "/workspace").unwrap().with_allow_all(true));
+        let c = ToolCtx { roots, ..c };
+        c.cancel.cancel(); // only the path matters: the scan stops at once
+        for p in ["C:", "c:", "C:\\", "/mnt/c"] {
+            let r = FsLargest.execute(json!({"path": p}), &c).await;
+            assert!(r.content.contains("cancelled"), "{p}: {}", r.content);
+        }
     }
 }

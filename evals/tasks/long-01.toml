@@ -1,0 +1,74 @@
+id = "long-01"
+category = "long"
+fixture = "branches"
+prompt = "The folder reports has one report per branch. Read every report completely and tell me how many people work at each branch, and how many that is in all."
+step_cap = 30
+timeout_secs = 600
+
+[[checks]]
+kind = "answer_contains"
+any = ["244"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["14"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["9"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["22"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["17"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["8"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["13"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["26"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["11"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["19"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["16"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["12"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["21"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["7"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["15"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["24"]
+
+[[checks]]
+kind = "answer_contains"
+any = ["10"]

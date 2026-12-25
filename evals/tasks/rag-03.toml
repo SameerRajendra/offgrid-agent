@@ -1,0 +1,9 @@
+id = "rag-03"
+category = "rag"
+fixture = "library"
+rag = true
+prompt = "I am seeing a new doctor. Which antibiotics should I tell them I cannot take?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["penicillin"]

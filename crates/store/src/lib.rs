@@ -5,7 +5,9 @@
 
 pub mod artifacts;
 pub mod mail;
+mod notes;
 pub mod schema;
+pub mod triage;
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -17,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use artifacts::{ArtifactSlice, ArtifactStore};
+pub use triage::{ModelResult, PendingMail, RuleResult, TriagedMail};
 pub use mail::{MailHeader, MailHit, MailQuery, MailRow, MailSyncState};
 
 pub struct Store {
@@ -171,7 +174,11 @@ impl Store {
 
     /// Deletes the session and its messages (runs, steps and tool calls stay as the audit log).
     pub fn delete_session(&self, id: &str) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM sessions WHERE id = ?1", [id])? > 0)
+        let gone = self.conn().execute("DELETE FROM sessions WHERE id = ?1", [id])? > 0;
+        if gone {
+            self.set_notes(id, "")?;
+        }
+        Ok(gone)
     }
 
     // ------------------------------------------------------------ allowed roots

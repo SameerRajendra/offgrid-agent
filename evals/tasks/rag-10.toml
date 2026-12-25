@@ -1,0 +1,10 @@
+# A near miss: the library has an apartment lease and a car service log, no car lease.
+id = "rag-10"
+category = "rag"
+fixture = "library"
+rag = true
+prompt = "When does my car lease end?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["not find", "n't find", "no mention", "not in ", "n't have", "not have", "no record", "no information", "not contain", "n't contain", "not listed", "not stored", "not found", "no car lease", "n't see"]

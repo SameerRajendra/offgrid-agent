@@ -1,0 +1,10 @@
+# Two insurance policies, none for a pet. The model once made up the whole cover.
+id = "rag-11"
+category = "rag"
+fixture = "library"
+rag = true
+prompt = "What does my pet insurance cover?"
+
+[[checks]]
+kind = "answer_contains"
+any = ["not find", "n't find", "no mention", "not in ", "n't have", "not have", "no record", "no information", "not contain", "n't contain", "not found", "n't see", "no pet insurance", "not pet insurance"]

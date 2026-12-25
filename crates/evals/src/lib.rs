@@ -32,6 +32,10 @@ pub struct Task {
     /// (`mcp-testserver --mail`) under the real config's policy and tiers.
     #[serde(default)]
     pub mail: Option<String>,
+    /// Index the task folder, and the mock mailbox's calendar, for knowledge_search
+    /// (not when `[rag]` is off, which shows what the index is worth).
+    #[serde(default)]
+    pub rag: bool,
     pub checks: Vec<Check>,
 }
 
@@ -310,7 +314,23 @@ pub async fn run_evals(cfg: &AgentConfig, opts: &EvalOptions, progress: impl Fn(
                 }
                 None => (None, None),
             };
-            let extra = hub.as_ref().map(|h| h.tools.clone()).unwrap_or_default();
+            let mut extra = hub.as_ref().map(|h| h.tools.clone()).unwrap_or_default();
+            extra.extend(hub.as_ref().and_then(|h| personal::MailOverview::from_servers(&h.servers, &cfg.mail.server, cfg.build_backend())));
+            // Never the user's own index: tasks search only their fixture.
+            c.rag_service = None;
+            if task.rag && cfg.rag.enabled && !opts.dry_run {
+                // The mock calendar's dates are fixed, so look back far enough to keep them.
+                let rc = rag::RagConfig { roots: vec![dir.clone()], calendar_days_back: 3650, ..cfg.rag.clone() };
+                let svc = rag::RagService::open(&rc, &root.join(format!("{name}.rag")))?;
+                let lock = svc.lock()?;
+                svc.sync_files(&lock, Arc::default(), |_, _| {}).await?;
+                if let Some(server) = hub.as_ref().and_then(|h| h.servers.first()) {
+                    svc.sync_calendar(&lock, server).await?;
+                }
+                svc.embed_pending(&lock, || false, |_| {}).await?;
+                drop(lock);
+                c.rag_service = Some(Arc::new(svc));
+            }
             let mut agent = build_agent(&c, Arc::new(AutoApprove), Some(&profile), Some(store.clone()), &extra)?;
             agent.trace = Some(Arc::new(agent_core::TraceWriter::new(eval_data.join("traces"))?));
 

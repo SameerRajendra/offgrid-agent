@@ -164,8 +164,11 @@ def big():
 
 
 if __name__ == "__main__":
-    if ROOT.exists():
-        shutil.rmtree(ROOT)
+    # Written by hand, not by this script: keep them.
+    keep = {"library", "branches"}
+    for d in ROOT.iterdir() if ROOT.exists() else []:
+        if d.name not in keep:
+            shutil.rmtree(d) if d.is_dir() else d.unlink()
     for f in (project, documents, logs, code, organize, big):
         f()
     print(f"fixtures written to {ROOT}")

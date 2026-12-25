@@ -9,8 +9,6 @@ A personal AI agent that runs entirely on one Windows laptop, with no cloud serv
 - **Evals:** 54 offline tasks with automatic checks; 52 passed in the last full run.
 - **Measured speed:** where the time goes, and three delays fixed ([docs/benchmarks/latency.md](docs/benchmarks/latency.md)).
 
-The original design is in [docs/Local AI agent system blueprint.docx](docs/Local%20AI%20agent%20system%20blueprint.docx).
-
 ## What it does
 
 | Part | What is built |

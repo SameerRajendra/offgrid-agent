@@ -5,7 +5,8 @@ another in recorded order, at temperature 0, with their recorded bodies, so ever
 the same prompts and the prompt cache behaves as it does for the agent. Each config gets a
 fresh server for every trace, so an n-gram pool cannot have seen the answers already.
 
-    python spec_replay.py --configs base,simple --traces evals.jsonl --out results.json
+    python spec_replay.py --configs base,simple --traces evals.jsonl --out results.json \\
+        --server llama-server.exe --lib-dir <its CUDA libraries> --model model.gguf
 """
 
 import argparse
@@ -15,12 +16,6 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
-
-BACKENDS = Path.home() / ".lmstudio/extensions/backends"
-SERVER = BACKENDS / "llama.cpp-win-x86_64-nvidia-cuda12-avx2-2.89.0/llama-server.exe"
-VENDOR = BACKENDS / "vendor/win-llama-cuda12-vendor-v2"
-MODEL = "${models}/lmstudio-community/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf"
-PORT = 8082
 
 CONFIGS = {
     "base": [],
@@ -36,16 +31,16 @@ CONFIGS = {
 }
 
 
-def start(config, log):
-    env = {**os.environ, "PATH": f"{VENDOR};{os.environ['PATH']}"}
-    cmd = [str(SERVER), "-m", MODEL, "--alias", "qwen/qwen3.5-9b", "--host", "127.0.0.1", "--port", str(PORT),
+def start(config, log, a):
+    env = {**os.environ, "PATH": f"{a.lib_dir};{os.environ['PATH']}"} if a.lib_dir else None
+    cmd = [a.server, "-m", a.model, "--alias", "qwen/qwen3.5-9b", "--host", "127.0.0.1", "--port", str(a.port),
            "-ngl", "99", "-c", "32768", "-np", "1", "--jinja", *CONFIGS[config]]
     proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
     for _ in range(120):
         if proc.poll() is not None:
             raise RuntimeError(f"{config}: server exited with {proc.returncode}, see {log.name}")
         try:
-            if urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2).status == 200:
+            if urllib.request.urlopen(f"http://127.0.0.1:{a.port}/health", timeout=2).status == 200:
                 return proc
         except OSError:
             time.sleep(0.5)
@@ -53,10 +48,10 @@ def start(config, log):
     raise RuntimeError(f"{config}: server not ready, see {log.name}")
 
 
-def send(body):
+def send(body, port):
     body = {**body, "temperature": 0, "stream": False}
     body.pop("stream_options", None)
-    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", json.dumps(body).encode(),
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     t = time.perf_counter()
     with urllib.request.urlopen(req, timeout=600) as r:
@@ -74,6 +69,10 @@ def main():
     p.add_argument("--configs", default="base,simple")
     p.add_argument("--traces", nargs="+", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--server", required=True, help="llama-server executable")
+    p.add_argument("--lib-dir", help="folder with the libraries it needs (CUDA)")
+    p.add_argument("--model", required=True, help="GGUF file")
+    p.add_argument("--port", type=int, default=8090)
     a = p.parse_args()
     out = Path(a.out)
     results = json.loads(out.read_text("utf-8")) if out.exists() else {}
@@ -82,11 +81,11 @@ def main():
             bodies = [json.loads(x)["body"] for x in Path(trace).read_text("utf-8").splitlines()]
             name = Path(trace).stem
             with open(out.with_name(f"server-{config}-{name}.log"), "w") as log:
-                proc = start(config, log)
+                proc = start(config, log, a)
                 try:
                     # Untimed warm-up on an unrelated prompt.
-                    send({"messages": [{"role": "user", "content": "Count to 20."}], "max_tokens": 64})
-                    rows = [send(b) for b in bodies]
+                    send({"messages": [{"role": "user", "content": "Count to 20."}], "max_tokens": 64}, a.port)
+                    rows = [send(b, a.port) for b in bodies]
                 finally:
                     proc.terminate()
                     proc.wait()

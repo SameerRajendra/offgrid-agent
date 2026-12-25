@@ -12,6 +12,7 @@ pub mod mcp_guard;
 pub mod organize;
 pub mod python;
 pub mod roots;
+pub mod settings;
 pub mod shell;
 pub mod util;
 pub mod write;

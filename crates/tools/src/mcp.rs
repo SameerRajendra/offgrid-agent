@@ -83,8 +83,7 @@ impl McpConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut cfg: McpConfig = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let mut cfg: McpConfig = crate::settings::load(path)?;
         let base = path.parent().unwrap_or(Path::new("."));
         for s in &mut cfg.servers {
             if s.command.is_relative() && (s.command.components().count() > 1 || base.join(&s.command).exists()) {

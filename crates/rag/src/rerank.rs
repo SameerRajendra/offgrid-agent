@@ -30,7 +30,7 @@ pub struct RerankConfig {
 
 impl Default for RerankConfig {
     fn default() -> Self {
-        Self { enabled: true, base_url: "http://127.0.0.1:8083/v1".into(), model: "reranker".into(), candidates: 20, weak: 0.5, context_tokens: 2048, server: None }
+        Self { enabled: true, base_url: String::new(), model: "reranker".into(), candidates: 20, weak: 0.5, context_tokens: 2048, server: None }
     }
 }
 

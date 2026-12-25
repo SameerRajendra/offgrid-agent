@@ -1,5 +1,6 @@
 # MCP servers the agent starts at launch (stdio). Their tools appear as
-# <name>__<tool>. Relative commands resolve against this folder.
+# <name>__<tool>. Relative commands resolve against this folder; ${name} is a
+# value from local.toml.
 # Tiers: see mcp-tiers.toml; a tool without readOnlyHint or an entry there is Dangerous.
 
 [[servers]]
@@ -14,7 +15,7 @@ timeout_secs = 30
 name = "thunderbird"
 # Thunderbird MCP extension's stdio bridge; answers only while Thunderbird runs.
 command = "node"
-args = ['${thunderbird_mcp}\mcp-bridge.cjs']
+args = ["${thunderbird_bridge}"]
 enabled = true
 timeout_secs = 60
 # Exposed with compacted schemas; the other tools go through thunderbird__call

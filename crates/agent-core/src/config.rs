@@ -125,8 +125,7 @@ pub struct AgentConfig {
 
 impl AgentConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut cfg: AgentConfig = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let mut cfg: AgentConfig = tools::settings::load(path)?;
         let base = path.parent().unwrap_or(Path::new("."));
         if cfg.agent.system_prompt.is_relative() {
             cfg.agent.system_prompt = base.join(&cfg.agent.system_prompt);

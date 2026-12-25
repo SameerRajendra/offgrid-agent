@@ -1,0 +1,26 @@
+# Values that differ per computer and person. Copy this file to local.toml in
+# the same folder and fill it in; Git ignores local.toml.
+# The other files in this folder use them as ${name}. Environment variables
+# work the same way (${USERPROFILE}), and ${project} is the project's folder.
+
+# The agent's own folder: workspace, data, sandbox.
+agent_home = '${USERPROFILE}\local-agent'
+# Rust and MinGW, for the scripts.
+toolchains = '${USERPROFILE}\toolchains'
+
+# Models (GGUF files).
+chat_model_file = '${USERPROFILE}\.lmstudio\models\lmstudio-community\Qwen3.5-9B-GGUF\Qwen3.5-9B-Q4_K_M.gguf'
+embedding_model_file = '${USERPROFILE}\.lmstudio\.internal\bundled-models\nomic-ai\nomic-embed-text-v1.5-GGUF\nomic-embed-text-v1.5.Q4_K_M.gguf'
+reranker_model_file = '${USERPROFILE}\.lmstudio\models\ggml-org\Qwen3-Reranker-0.6B-Q8_0-GGUF\qwen3-reranker-0.6b-q8_0.gguf'
+
+# Folders whose documents the agent can search.
+search_folders = ['${USERPROFILE}\Documents']
+
+# mcp-bridge.cjs of the Thunderbird MCP extension.
+thunderbird_bridge = '${USERPROFILE}\thunderbird-mcp\mcp-bridge.cjs'
+
+# Mail triage. about_me is told to the model: who you are, which mail matters
+# to you and which does not. Senders are addresses ("jane@corp.com") or domains.
+about_me = ""
+important_senders = []
+muted_senders = []

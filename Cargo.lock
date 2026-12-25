@@ -45,7 +45,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "toml",
  "tools",
  "tracing",
  "uuid",
@@ -2850,7 +2849,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "toml",
  "tools",
  "tracing",
 ]
@@ -3083,7 +3081,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "toml",
  "tools",
  "tracing",
 ]

@@ -1,4 +1,5 @@
-# local-agent configuration (M1). Paths may be absolute or relative to this file.
+# local-agent configuration. Paths may be absolute or relative to this file.
+# ${name} is a value of this computer, from local.toml (see local.example.toml).
 
 [backend]
 # The agent's own llama-server (see [server]). To go back to LM Studio, set
@@ -13,7 +14,7 @@ send_chat_template_kwargs = true
 # Started when first needed, stopped with the app. exe is unset: uses the newest
 # CUDA llama-server that comes with LM Studio. Log: <data>/logs/llama-server.log
 enabled = true
-model_path = '${models}\lmstudio-community\Qwen3.5-9B-GGUF\Qwen3.5-9B-Q4_K_M.gguf'
+model_path = "${chat_model_file}"
 # The model's own template, except that past turns stay as they were read when
 # thinking is off (docs/benchmarks/latency.md). Made for Qwen3.5: remove this line when model_path is another model.
 chat_template = "templates/qwen3.5.jinja"
@@ -78,7 +79,7 @@ dir = '${agent_home}\data'
 # Index of your documents and calendar for knowledge_search (docs/rag.md),
 # in <data>/rag.db. Update it by hand with: agent index
 enabled = true
-roots = ['${USERPROFILE}', 'D:\']
+roots = "${search_folders}"
 # Made-up documents for the evals, not yours.
 exclude = ['${project}\evals']
 sync_minutes = 30
@@ -89,7 +90,7 @@ base_url = "http://127.0.0.1:8082/v1"
 model = "nomic-embed-text-v1.5"
 
 [rag.server]
-model_path = '${USERPROFILE}\.lmstudio\.internal\bundled-models\nomic-ai\nomic-embed-text-v1.5-GGUF\nomic-embed-text-v1.5.Q4_K_M.gguf'
+model_path = "${embedding_model_file}"
 args = [
   "-ngl", "99", "--embeddings", "--pooling", "mean", "-np", "4", "-b", "2048", "-ub", "2048",
   # Frees its GPU memory after 5 idle minutes.
@@ -108,7 +109,7 @@ context_tokens = 2048
 weak = 0.5
 
 [rag.rerank.server]
-model_path = '${models}\ggml-org\Qwen3-Reranker-0.6B-Q8_0-GGUF\qwen3-reranker-0.6b-q8_0.gguf'
+model_path = "${reranker_model_file}"
 args = [
   # One passage at a time: as fast as four here, and 670 MB less GPU memory.
   "-ngl", "99", "--reranking", "-np", "1", "-b", "2048", "-ub", "2048", "--cache-ram", "0",

@@ -1,7 +1,7 @@
 //! How often a search finds the passage a question was written from, with and
 //! without the reranker. Private questions stay in a file outside the repo.
 //!
-//! cargo run -p rag --example search_bench -- agent.toml ${agent_home}\data questions.json [unanswerable.txt [found.json]]
+//! cargo run -p rag --example search_bench -- agent.toml <data folder> questions.json [unanswerable.txt [found.json]]
 //!
 //! questions.json: [{"q": question, "key": path, "text": passage}, …]
 //! found.json gets the passages found for each question, for judging them.
@@ -33,7 +33,7 @@ fn quantiles(name: &str, mut v: Vec<f32>) {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let cfg: toml::Table = std::fs::read_to_string(&a[0])?.parse()?;
+    let cfg = tools::settings::load_table(a[0].as_ref())?;
     let cfg: RagConfig = cfg["rag"].clone().try_into()?;
     let svc = RagService::open(&cfg, a[1].as_ref())?;
     let qs: Vec<Question> = serde_json::from_str(&std::fs::read_to_string(&a[2])?)?;

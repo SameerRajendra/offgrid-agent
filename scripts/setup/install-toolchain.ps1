@@ -1,10 +1,14 @@
 # Installs the build toolchain for local-agent without Visual Studio:
-#   - Rust stable, GNU target (x86_64-pc-windows-gnu), homes on ${toolchains}
+#   - Rust stable, GNU target (x86_64-pc-windows-gnu), homes in `toolchains` (configs\local.toml)
 #   - WinLibs MinGW-w64 GCC (POSIX threads, MSVCRT runtime, matches the Rust gnu target)
 # Idempotent: safe to re-run.
+param([string]$Root)
 $ErrorActionPreference = 'Stop'
+if (-not $Root) {
+    . (Join-Path $PSScriptRoot '..\settings.ps1')
+    $Root = Get-LocalSetting toolchains
+}
 
-$Root      = '${toolchains}'
 $WinLibsV  = '16.2.0posix-23.1.3-14.0.0-msvcrt-r3'
 $WinLibsZ  = 'winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64msvcrt-14.0.0-r3.zip'
 $WinLibsUrl = "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WinLibsV/$WinLibsZ"

@@ -19,11 +19,12 @@ A single-user AI agent that runs fully offline on this laptop: Tauri 2 + React U
 | `apps/desktop` | Tauri 2 app (React, Tailwind, shadcn-style components): sessions, diff and folder-tree previews, undo |
 | `configs/agent.toml` | Backend, sampling profiles, workspace, sandbox, data dir |
 | `configs/mcp.toml`, `configs/mcp-tiers.toml` | MCP servers started at launch, and approval-tier overrides per MCP tool |
+| `configs/local.toml` | This computer's values: folders, model files, your mail rules. Not in Git; `local.example.toml` is the template |
 | `configs/prompts/system.md` | System prompt template |
 | `evals/` | Eval tasks and fixtures; `make_fixtures.py` regenerates the fixtures deterministically |
 | `docs/benchmarks/` | Eval reports kept as baselines |
-| `scripts/setup/install-toolchain.ps1` | Rust GNU toolchain + WinLibs MinGW on ${toolchains} (no Visual Studio) |
-| `scripts/sandbox/setup-agent-sandbox.ps1` | Creates the `agent-sandbox` WSL distro (only ${agent_home}\workspace is mounted, at /workspace) |
+| `scripts/setup/install-toolchain.ps1` | Rust GNU toolchain + WinLibs MinGW in `toolchains` (no Visual Studio) |
+| `scripts/sandbox/setup-agent-sandbox.ps1` | Creates the `agent-sandbox` WSL distro (only `<agent_home>\workspace` is mounted, at /workspace) |
 | `scripts/dev.ps1` | Runs the desktop app in dev mode |
 
 ## Tools and approvals
@@ -33,6 +34,16 @@ A single-user AI agent that runs fully offline on this laptop: Tauri 2 + React U
 | Read | `fs_list`, `fs_read`, `fs_search`, `fs_stat`, `fs_duplicates`, `fs_largest`, `artifact_read`, `knowledge_search`, `mail_overview`, `calculate`, `task_notes` | never asked |
 | Write | `fs_write`, `fs_patch`, `fs_organize` (inside the workspace) | asked with a diff or before/after tree, unless auto-approve writes is on for the session; every change is journaled and can be undone |
 | Dangerous | `shell`, `python` (WSL sandbox, no network), `fs_trash` (Recycle Bin), any write outside the workspace, MCP tools without `readOnlyHint` or a tier override | always asked |
+
+## Settings
+
+Nothing that belongs to one computer or person is in the code or the shared configs. They use `${name}`, filled in from `configs/local.toml`, or from an environment variable with that name; `${project}` is this folder. Start with the template and fill in your folders and model files:
+
+```powershell
+Copy-Item configs\local.example.toml configs\local.toml
+```
+
+A name that is not set stops the agent with a message that says which one. The scripts read the same file.
 
 ## Run
 
@@ -95,7 +106,7 @@ cargo run -p cli -- index status --failed
 
 Tests: `cargo test --workspace --exclude local-agent-desktop` (the shell and python tests run against `agent-sandbox` and skip themselves when it isn't installed).
 
-Data (`[data] dir`, default `${agent_home}\data`): `agent.db`, `artifacts/`, and `traces/YYYY-MM-DD.jsonl` (one JSONL line per step, and one per context compaction). Where the time goes: [docs/benchmarks/latency.md](docs/benchmarks/latency.md).
+Data (`[data] dir`, `<agent_home>\data`): `agent.db`, `artifacts/`, and `traces/YYYY-MM-DD.jsonl` (one JSONL line per step, and one per context compaction). Where the time goes: [docs/benchmarks/latency.md](docs/benchmarks/latency.md).
 
 ## M1 notes for later phases
 

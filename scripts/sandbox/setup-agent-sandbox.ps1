@@ -1,16 +1,19 @@
 # Creates the `agent-sandbox` WSL2 distro used by the agent's shell tool.
-#   - fresh Ubuntu 24.04 rootfs under ${agent_home}\wsl (does not touch your `Ubuntu` distro)
+#   - fresh Ubuntu 24.04 rootfs under <agent_home>\wsl (agent_home: configs\local.toml) (does not touch your `Ubuntu` distro)
 #   - non-root user `agent`
 #   - Windows drives NOT automounted, Windows interop off, Windows PATH not appended
-#   - only ${agent_home}\workspace is mounted, at /workspace
+#   - only <agent_home>\workspace is mounted, at /workspace
 # Idempotent: re-running re-applies the configuration.
 param(
     [string]$Distro    = 'agent-sandbox',
     [string]$Image     = 'Ubuntu-24.04',
-    [string]$Location  = '${agent_home}\wsl',
-    [string]$Workspace = '${agent_home}\workspace'
+    [string]$Location,
+    [string]$Workspace
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\settings.ps1')
+if (-not $Location)  { $Location  = Join-Path (Get-LocalSetting agent_home) 'wsl' }
+if (-not $Workspace) { $Workspace = Join-Path (Get-LocalSetting agent_home) 'workspace' }
 
 function Get-Distros {
     $raw = wsl.exe -l -q

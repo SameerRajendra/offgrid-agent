@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use backends::{Backend, BackendEvent, Channel, ChatMessage, ChatRequest, SamplingProfile};
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
 use futures::StreamExt;
@@ -54,8 +54,7 @@ impl TriageConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        tools::settings::load(path)
     }
 
     /// Names the prompt: a changed prompt or `about` judges mail again.

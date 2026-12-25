@@ -255,7 +255,7 @@ fn git_rev(dir: &Path) -> Option<String> {
 /// policy and tiers), with the mock mailbox in `dir` as the command.
 async fn mock_mailbox(cfg: &AgentConfig, dir: &Path) -> Result<tools::mcp::McpHub> {
     let mut mc = tools::mcp::McpConfig::load(&cfg.agent.mcp_config)?;
-    let mut server = mc.servers.iter().find(|s| s.name == "thunderbird").cloned().context("mail tasks need a [[servers]] entry named thunderbird in mcp.toml")?;
+    let mut server = mc.servers.iter().find(|s| s.name == cfg.mail.server).cloned().with_context(|| format!("mail tasks need a [[servers]] entry named {} in mcp.toml", cfg.mail.server))?;
     let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) { "mcp-testserver.exe" } else { "mcp-testserver" });
     anyhow::ensure!(exe.exists(), "{} not found; run `cargo build -p mcp-testserver`", exe.display());
     server.command = exe;

@@ -78,7 +78,7 @@ impl Default for RagConfig {
             calendar_server: "thunderbird".into(),
             calendar_days_back: 365,
             calendar_days_ahead: 365,
-            base_url: "http://127.0.0.1:8082/v1".into(),
+            base_url: String::new(),
             model: "nomic-embed-text-v1.5".into(),
             context_tokens: 8192,
             server: None,
@@ -108,6 +108,8 @@ pub struct IndexLock(#[allow(dead_code)] std::fs::File);
 impl RagService {
     /// Opens `<data_dir>/rag.db`. The embedding server starts when first needed.
     pub fn open(cfg: &RagConfig, data_dir: &Path) -> Result<Self> {
+        anyhow::ensure!(!cfg.base_url.is_empty(), "[rag] base_url is not set");
+        anyhow::ensure!(!cfg.rerank.as_ref().is_some_and(|r| r.enabled && r.base_url.is_empty()), "[rag.rerank] base_url is not set");
         let index = RagIndex::open(&data_dir.join("rag.db"))?;
         index.use_model(&cfg.model)?;
         let server = cfg.server.clone().filter(|s| s.enabled).map(|s| {

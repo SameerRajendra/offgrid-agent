@@ -10,7 +10,7 @@ at least part of the runs, so read the ratios, not the absolute speeds.
 Traces, recorded with agent-serving-bench's `record/proxy.py`:
 - **tasks**: every 4th eval task, 36 requests, about 3,900 output tokens
 - **copy**: 2 requests from a real session that copied a 200-line listing into a script, 4,353 output tokens.
-  Private mail: kept in `${agent_home}\data\bench`, not in the repo.
+  Private mail: kept in `<data>\bench`, not in the repo.
 
 | Config | tasks tok/s | copy tok/s | copy decode s | accepted (tasks / copy) | same output as base (tasks / copy) |
 |---|---:|---:|---:|---|---|

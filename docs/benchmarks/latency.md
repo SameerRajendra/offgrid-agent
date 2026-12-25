@@ -1,7 +1,7 @@
 # Where the agent's time goes (2026-12-23)
 
 Setup: Qwen3.5-9B Q4_K_M, llama-server 1.2.0-dev bundled with LM Studio, RTX 4060 laptop (8 GB), 32K context,
-one slot. Profiled with Nsight Systems 2026.3.1; captures in `${agent_home}\data\bench\nsight` (not in the repo).
+one slot. Profiled with Nsight Systems 2026.3.1; captures in `<data>\bench\nsight` (not in the repo).
 
 ## The GPU
 
